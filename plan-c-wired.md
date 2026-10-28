@@ -329,6 +329,148 @@ pw-link -l | rg -A5 '<physical_mic_node_name>'
 
 ---
 
+## 10. AIを使わない従来型ボイスチェンジャーの構成
+
+w-okada の部分を、ピッチシフトやフォルマント操作などの DSP 処理に置き換える構成。送話・受話の配線(`vc_out` → `vc_mic` → `to_phone`)、スマホ側の設定、テスト手順はそのまま使える。
+
+### 10.1 AI方式との比較
+
+| 項目 | AI(RVC) | 従来型(DSP) |
+|---|---|---|
+| 遅延 | 0.1〜0.3秒 | 0.01〜0.1秒程度 |
+| 必要なもの | NVIDIA GPU、モデル | CPU だけ(ハードウェア機なら PC も不要) |
+| 声の自然さ | 高い(別人の声になる) | 機械っぽくなりやすい。大きく変えるほど不自然になる |
+| 元の声の特徴 | かなり消える | **声質がかなり残る** |
+| 元に戻されるリスク | 小さい | **逆方向のピッチシフトで、ある程度元に近い声に戻せる** |
+| 安定性 | GPU やドライバに依存する | 非常に安定している |
+
+身元を隠す目的なら AI 方式の方が向いている。従来型は「遅延を小さくしたい」「GPU を使いたくない」「確実に動いてほしい」場合に向く。
+
+### 10.2 方式A:PipeWire の filter-chain + Rubber Band(PCだけで完結)
+
+Rubber Band の LADSPA プラグインでピッチを変え、PipeWire の内蔵 EQ で高域を少し持ち上げる。
+**w-okada と同時に動かさないこと**(両方が `vc_out` に出力すると二重の声になる)。そのため、常駐させずに必要なときだけ起動する別の設定ファイルにしている。
+
+#### NixOS 設定
+
+```nix
+{
+  environment.systemPackages = with pkgs; [
+    rubberband    # ladspa-rubberband.so を含む(含まれているかは下のコマンドで確認)
+    ladspa-sdk    # analyseplugin でポート名を調べる
+  ];
+  environment.sessionVariables.LADSPA_PATH = "${pkgs.rubberband}/lib/ladspa";
+}
+```
+
+```bash
+# プラグインがあるか、コントロールのポート名は何かを確認する
+analyseplugin "$LADSPA_PATH/ladspa-rubberband.so"
+```
+
+#### `~/.config/pipewire/dsp-voice.conf`
+
+```
+context.properties = { log.level = 0 }
+
+context.spa-libs = {
+    audio.convert.* = audioconvert/libspa-audioconvert
+    support.*       = support/libspa-support
+}
+
+context.modules = [
+    { name = libpipewire-module-rt flags = [ ifexists nofail ] }
+    { name = libpipewire-module-protocol-native }
+    { name = libpipewire-module-client-node }
+    { name = libpipewire-module-adapter }
+
+    { name = libpipewire-module-filter-chain
+      args = {
+        node.description = "DSP Voice"
+        media.name       = "DSP Voice"
+        filter.graph = {
+          nodes = [
+            {
+              type   = ladspa
+              name   = pitch
+              plugin = "ladspa-rubberband"
+              label  = "rubberband-pitchshifter-mono"   # 名前は analyseplugin で確認する
+              control = {
+                "Semitones"          = 4    # 男性の声が元なら +3〜+5、女性の声が元なら -2〜-4
+                "Cents"              = 0
+                "Formant Preserving" = 0    # 0: フォルマントも一緒に動く / 1: フォルマントを保つ
+              }
+            }
+            {
+              type  = builtin
+              name  = brighten
+              label = bq_highshelf
+              control = { "Freq" = 3000.0 "Q" = 0.7 "Gain" = 3.0 }
+            }
+          ]
+          links = [
+            { output = "pitch:Output" input = "brighten:In" }   # ポート名は analyseplugin で確認する
+          ]
+        }
+        capture.props = {
+          node.name          = "dsp_voice_in"
+          target.object      = "<physical_mic_node_name>"
+          audio.position     = [ MONO ]
+          node.dont-fallback = true
+          stream.dont-remix  = true
+        }
+        playback.props = {
+          node.name          = "dsp_voice_out"
+          target.object      = "vc_out"   # 以降の配線は AI 方式と同じ
+          audio.position     = [ MONO ]
+          node.dont-fallback = true
+        }
+      }
+    }
+]
+```
+
+#### 起動と停止
+
+```bash
+# w-okada を止めてから起動する
+pipewire -c dsp-voice.conf
+# 停止は Ctrl+C。停止すると vc_out に何も入らなくなり、送話は無音になる
+```
+
+#### 中性的な声にするための調整
+
+- **フォルマントを保つ(1)** と、声の高さだけが変わる。そのため、男性の声が元だと「高い声で歌う男性」のように聞こえやすい。
+- **フォルマントを保たない(0)** と、声質も一緒に変わる。大きく変えると「早回し」のような声になるため、中性的にしたいときは **+2〜+4 半音** くらいに抑える。
+- 高域を少し持ち上げる(`bq_highshelf`)と、明るく軽い印象になる。逆に女性の声を下げる場合は、`Gain` をマイナスにするか低域を足す。
+- **Wet-Dry Mix のような「原音を混ぜる」コントロールがある場合は、必ず処理後の音 100% にする**(どちらの端が処理後の音かは、テストで確認する)。
+
+> ピッチとフォルマントを独立に動かしたい場合は、Carla(`pkgs.carla`)で Linux 対応の LV2 / VST3 プラグインを読み込み、PipeWire の JACK 互換レイヤー経由で「物理マイク → Carla → `vc_out`」とつなぐ方法もある。プラグインごとに機能や Linux 対応状況が違うので、使う前に確認すること。
+
+### 10.3 方式B:ハードウェアのボイスチェンジャー(PC不要)
+
+Roland VT-4 などのボイストランスフォーマーは、ピッチとフォルマントをスライダーで独立に調整でき、遅延もほとんどない。PC を使わずにスマホへ直接つなげる。
+
+```
+[ダイナミックマイク] → [VT-4] → 出力 → アッテネーター → [4極→3極 分岐ケーブル] マイク(桃) → スマホ
+                                                        ヘッドホン(緑) → ヘッドホン
+```
+
+- 電源は USB から取る(モバイルバッテリーでも動くかは要確認)。
+- VT-4 の出力はライン/ヘッドホンレベルなので、2章と同じアッテネーターが必要。
+- **原音と処理後の音のバランスを調整する機能がある場合は、処理後の音だけになるように設定する**(取扱説明書で確認すること)。
+- USB でつなぐと PC のオーディオインターフェースとしても使える。その場合は、VT-4 をデバイス①の代わりにして、その出力を `vc_out` へ流せば、PC の配線とも組み合わせられる。
+- 中性的な声の目安:PITCH を少し上げ(または下げ)、FORMANT は PITCH より控えめに同じ方向へ動かす。
+
+### 10.4 従来型での「元の声の漏れ」チェックの追加項目
+
+- [ ] 原音を混ぜる設定(Wet-Dry Mix、BALANCE など)が処理後の音 100% になっている
+- [ ] w-okada と DSP の両方が `vc_out` に出力していない(二重の声にならない)
+- [ ] `pw-link -l` で、物理マイクの出力先が `dsp_voice_in` だけになっている
+- [ ] DSP を止めると、送話が無音になる
+
+---
+
 ## 補足
 
 - AIで変換しても、話し方の癖や抑揚は残る。身元を完全に隠すことまではできない。
