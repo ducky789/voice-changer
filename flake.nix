@@ -42,9 +42,17 @@
 
       mkPackages = pkgs: rec {
         open-jtalk-dict = pkgs.callPackage ./nix/open-jtalk-dict.nix { };
+        kokoro-en = pkgs.callPackage ./nix/kokoro.nix { };
         withRuntime =
           vvchanger: llama-cpp:
-          pkgs.callPackage ./nix/full.nix { inherit vvchanger open-jtalk-dict llama-cpp; };
+          pkgs.callPackage ./nix/full.nix {
+            inherit
+              vvchanger
+              open-jtalk-dict
+              llama-cpp
+              kokoro-en
+              ;
+          };
 
         # whisper on the CPU / NVIDIA CUDA / any Vulkan GPU, without VOICEVOX.
         vvchanger = pkgs.callPackage ./nix/package.nix { };
@@ -96,6 +104,9 @@
           VVCHANGER_OPEN_JTALK_DICT = "${self.packages.${pkgs.stdenv.hostPlatform.system}.open-jtalk-dict}";
           VVCHANGER_LLAMA_INCLUDE = "${pkgs.llama-cpp.dev}/include";
           VVCHANGER_LLAMA_CPP = "${pkgs.llama-cpp}";
+          VVCHANGER_SHERPA_INCLUDE = "${pkgs.sherpa-onnx}/include";
+          VVCHANGER_SHERPA_ONNX = "${pkgs.sherpa-onnx}";
+          VVCHANGER_KOKORO = "${self.packages.${pkgs.stdenv.hostPlatform.system}.kokoro-en}";
         };
       });
 

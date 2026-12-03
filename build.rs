@@ -1,38 +1,65 @@
-//! Generates the llama.cpp type definitions (parameter structs, batch, chat
-//! message) from the `llama.h` of the llama.cpp build that is loaded at
-//! runtime, so the struct layouts always match that library.
+//! Generates the type definitions (parameter and config structs) of the C
+//! libraries that vvc loads at runtime with `dlopen`, from the headers of
+//! the same builds, so the struct layouts always match those libraries:
 //!
-//! The header directory comes from `VVCHANGER_LLAMA_INCLUDE` (set by the Nix
-//! package and dev shell to nixpkgs' `llama-cpp.dev`).
+//! - llama.cpp (`llama.h`, from `VVCHANGER_LLAMA_INCLUDE`): translation
+//! - sherpa-onnx (`sherpa-onnx/c-api/c-api.h`, from
+//!   `VVCHANGER_SHERPA_INCLUDE`): foreign-language speech synthesis
+//!
+//! The Nix package and dev shell set both variables.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
-const ENV_INCLUDE: &str = "VVCHANGER_LLAMA_INCLUDE";
+fn include_dir(var: &str, what: &str) -> PathBuf {
+    println!("cargo:rerun-if-env-changed={var}");
+    std::env::var_os(var).map(PathBuf::from).unwrap_or_else(|| {
+        panic!(
+            "{var} is not set: point it at the include directory of {what} (or use `nix develop`)"
+        )
+    })
+}
+
+fn generate(header: &Path, include: &Path, out: &str, types: &[&str]) {
+    println!("cargo:rerun-if-changed={}", header.display());
+    let mut b = bindgen::Builder::default()
+        .header(header.to_string_lossy())
+        .clang_arg(format!("-I{}", include.display()))
+        // Types only: the functions are resolved with dlopen.
+        .derive_default(true)
+        .layout_tests(false);
+    for t in types {
+        b = b.allowlist_type(t);
+    }
+    b.generate()
+        .unwrap_or_else(|e| panic!("failed to generate bindings for {}: {e}", header.display()))
+        .write_to_file(PathBuf::from(std::env::var("OUT_DIR").unwrap()).join(out))
+        .expect("failed to write bindings");
+}
 
 fn main() {
-    println!("cargo:rerun-if-env-changed={ENV_INCLUDE}");
-    let include = std::env::var(ENV_INCLUDE).unwrap_or_else(|_| {
-        panic!(
-            "{ENV_INCLUDE} is not set: point it at the include directory of llama.cpp \
-             (e.g. nixpkgs llama-cpp.dev/include, or use `nix develop`)"
-        )
-    });
-    let header = PathBuf::from(&include).join("llama.h");
-    println!("cargo:rerun-if-changed={}", header.display());
-
-    bindgen::Builder::default()
-        .header(header.to_string_lossy())
-        .clang_arg(format!("-I{include}"))
-        // Types only: the functions are resolved with dlopen (src/translate.rs).
-        .allowlist_type(
+    let llama = include_dir(
+        "VVCHANGER_LLAMA_INCLUDE",
+        "llama.cpp (nixpkgs llama-cpp.dev)",
+    );
+    generate(
+        &llama.join("llama.h"),
+        &llama,
+        "llama_types.rs",
+        &[
             "llama_(model_params|context_params|batch|chat_message|sampler_chain_params)",
-        )
-        .allowlist_type("llama_token|llama_pos|llama_seq_id")
-        .allowlist_type("ggml_log_level|ggml_log_callback")
-        .derive_default(false)
-        .layout_tests(false)
-        .generate()
-        .expect("failed to generate llama.cpp bindings")
-        .write_to_file(PathBuf::from(std::env::var("OUT_DIR").unwrap()).join("llama_types.rs"))
-        .expect("failed to write llama.cpp bindings");
+            "llama_token|llama_pos|llama_seq_id",
+            "ggml_log_level|ggml_log_callback",
+        ],
+    );
+
+    let sherpa = include_dir(
+        "VVCHANGER_SHERPA_INCLUDE",
+        "sherpa-onnx (nixpkgs sherpa-onnx)",
+    );
+    generate(
+        &sherpa.join("sherpa-onnx/c-api/c-api.h"),
+        &sherpa,
+        "sherpa_types.rs",
+        &["SherpaOnnxOfflineTtsConfig", "SherpaOnnxGeneratedAudio"],
+    );
 }

@@ -22,7 +22,15 @@ let
       vulkan = pkgs.llama-cpp-vulkan;
     }
     .${cfg.acceleration} or pkgs.llama-cpp;
-  vvchanger-full = pkgs.callPackage ./full.nix { inherit vvchanger open-jtalk-dict llama-cpp; };
+  kokoro-en = pkgs.callPackage ./kokoro.nix { };
+  vvchanger-full = pkgs.callPackage ./full.nix {
+    inherit
+      vvchanger
+      open-jtalk-dict
+      llama-cpp
+      kokoro-en
+      ;
+  };
 in
 {
   options.services.vvchanger = {

@@ -3,6 +3,7 @@ mod audio;
 mod config;
 mod dsp;
 mod engines;
+mod foreign_tts;
 mod translate;
 mod ui;
 mod vvcore;
@@ -49,8 +50,12 @@ struct Cli {
     #[arg(long, value_name = "TEXT")]
     say: Option<String>,
     /// With --say: write the result to a WAV file.
-    #[arg(long, value_name = "PATH", requires = "say")]
+    #[arg(long, value_name = "PATH")]
     wav: Option<PathBuf>,
+    /// Synthesize English TEXT with the foreign-language voice (Kokoro)
+    /// and exit (no TUI). Use --wav to save it.
+    #[arg(long, value_name = "TEXT", conflicts_with = "say")]
+    say_en: Option<String>,
     /// Transcribe a WAV file with whisper and exit (no TUI).
     #[arg(long, value_name = "WAV", conflicts_with = "say")]
     transcribe: Option<PathBuf>,
@@ -116,6 +121,9 @@ fn main() -> Result<()> {
     if let Some(text) = cli.say {
         return say(&config, &text, cli.wav.as_deref());
     }
+    if let Some(text) = cli.say_en {
+        return say_en(&config, &text, cli.wav.as_deref());
+    }
     if let Some(path) = cli.transcribe {
         return transcribe(&config, &path);
     }
@@ -178,6 +186,32 @@ fn say(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<()>
     let samples = engines::synthesize(config, text, config.style_id, RATE)?;
     eprintln!(
         "{label}: {:.2}s of audio in {:.2?}",
+        samples.len() as f32 / RATE as f32,
+        started.elapsed()
+    );
+    if let Some(path) = wav {
+        std::fs::write(path, dsp::encode_wav_i16(&samples, RATE)?)?;
+        eprintln!("wrote {}", path.display());
+    }
+    Ok(())
+}
+
+/// Non-interactive foreign-language synthesis for testing Kokoro.
+fn say_en(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<()> {
+    const RATE: u32 = 24000;
+    let started = std::time::Instant::now();
+    let k = foreign_tts::kokoro(config)?;
+    eprintln!("{}: ready in {:.2?}", k.label(), started.elapsed());
+    let voice = foreign_tts::KOKORO_EN_VOICES
+        .get(config.foreign_tts.speaker as usize)
+        .map_or_else(
+            || format!("speaker {}", config.foreign_tts.speaker),
+            |v| foreign_tts::voice_label(v),
+        );
+    let started = std::time::Instant::now();
+    let samples = foreign_tts::synthesize(config, text, RATE)?;
+    eprintln!(
+        "{voice}: {:.2}s of audio in {:.2?}",
         samples.len() as f32 / RATE as f32,
         started.elapsed()
     );

@@ -60,6 +60,36 @@ pub const DEFAULT_WHISPER_MODEL: &str = if cfg!(any(feature = "cuda", feature = 
 pub const ENV_CORE_DIR: &str = "VVCHANGER_VOICEVOX_CORE";
 pub const ENV_DICT_DIR: &str = "VVCHANGER_OPEN_JTALK_DICT";
 pub const ENV_LLAMA_DIR: &str = "VVCHANGER_LLAMA_CPP";
+pub const ENV_SHERPA_DIR: &str = "VVCHANGER_SHERPA_ONNX";
+pub const ENV_KOKORO_DIR: &str = "VVCHANGER_KOKORO";
+
+/// Speech synthesis for the translated speech (Kokoro via sherpa-onnx).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ForeignTtsConfig {
+    /// sherpa-onnx installation (`lib/libsherpa-onnx-c-api.so`); falls back
+    /// to the `VVCHANGER_SHERPA_ONNX` environment variable.
+    pub sherpa_onnx_dir: Option<PathBuf>,
+    /// Kokoro model directory (model.onnx, voices.bin, tokens.txt,
+    /// espeak-ng-data); falls back to `VVCHANGER_KOKORO`.
+    pub kokoro_dir: Option<PathBuf>,
+    /// Kokoro speaker id (see `foreign_tts::KOKORO_EN_VOICES`).
+    pub speaker: u32,
+    /// CPU threads; 0 = automatic.
+    pub threads: u16,
+}
+
+impl Default for ForeignTtsConfig {
+    fn default() -> Self {
+        Self {
+            sherpa_onnx_dir: None,
+            kokoro_dir: None,
+            // af_bella
+            speaker: 1,
+            threads: 0,
+        }
+    }
+}
 
 /// Default translation model: Google TranslateGemma 4B (55 languages, any
 /// direction), 4-bit.
@@ -202,6 +232,7 @@ pub struct Config {
     pub voice: VoiceParams,
     pub vad: VadConfig,
     pub translate: TranslateConfig,
+    pub foreign_tts: ForeignTtsConfig,
 }
 
 impl Default for Config {
@@ -228,6 +259,7 @@ impl Default for Config {
             voice: VoiceParams::default(),
             vad: VadConfig::default(),
             translate: TranslateConfig::default(),
+            foreign_tts: ForeignTtsConfig::default(),
         }
     }
 }
@@ -296,19 +328,31 @@ impl Config {
 
     /// The llama.cpp installation used for translation.
     pub fn llama_cpp_dir(&self) -> Result<PathBuf> {
-        self.translate
-            .llama_cpp_dir
-            .clone()
-            .or_else(|| {
-                std::env::var_os(ENV_LLAMA_DIR)
-                    .filter(|v| !v.is_empty())
-                    .map(PathBuf::from)
-            })
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "llama.cpp not configured: set translate.llama_cpp_dir or ${ENV_LLAMA_DIR}"
-                )
-            })
+        dir_or_env(
+            &self.translate.llama_cpp_dir,
+            ENV_LLAMA_DIR,
+            "llama.cpp",
+            "translate.llama_cpp_dir",
+        )
+    }
+
+    /// The sherpa-onnx installation and the Kokoro model directory.
+    pub fn foreign_tts_paths(&self) -> Result<(PathBuf, PathBuf)> {
+        let f = &self.foreign_tts;
+        Ok((
+            dir_or_env(
+                &f.sherpa_onnx_dir,
+                ENV_SHERPA_DIR,
+                "sherpa-onnx",
+                "foreign_tts.sherpa_onnx_dir",
+            )?,
+            dir_or_env(
+                &f.kokoro_dir,
+                ENV_KOKORO_DIR,
+                "the Kokoro model",
+                "foreign_tts.kokoro_dir",
+            )?,
+        ))
     }
 
     /// True when `text` should be discarded as a known whisper hallucination.
@@ -316,6 +360,18 @@ impl Config {
         let t = text.trim();
         t.is_empty() || self.ignore_phrases.iter().any(|p| p.trim() == t)
     }
+}
+
+/// A directory from the config, else from an environment variable.
+fn dir_or_env(value: &Option<PathBuf>, env: &str, what: &str, key: &str) -> Result<PathBuf> {
+    value
+        .clone()
+        .or_else(|| {
+            std::env::var_os(env)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        })
+        .ok_or_else(|| anyhow::anyhow!("{what} not configured: set {key} or ${env}"))
 }
 
 /// Download URL of a ggml model given by name.
