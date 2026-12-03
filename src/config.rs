@@ -95,7 +95,7 @@ impl Default for Config {
             voicevox_core_dir: None,
             open_jtalk_dict: None,
             voicevox_cpu_threads: 0,
-            whisper_model: "small".into(),
+            whisper_model: "large-v3-turbo-q5_0".into(),
             whisper_threads: 0,
             whisper_use_gpu: true,
             whisper_gpu_device: 0,
@@ -210,17 +210,19 @@ mod tests {
         assert_eq!(c.style_id, 8);
         assert_eq!(c.vad.silence_ms, 900);
         assert_eq!(c.vad.threshold_db, -40.0);
-        assert_eq!(c.whisper_model, "small");
+        assert_eq!(c.whisper_model, "large-v3-turbo-q5_0");
     }
 
     #[test]
     fn whisper_model_location() {
         let mut c = Config::default();
         let (path, url) = c.whisper_model_location();
-        assert!(path.ends_with("vvchanger/models/ggml-small.bin"));
+        assert!(path.ends_with("vvchanger/models/ggml-large-v3-turbo-q5_0.bin"));
         assert_eq!(
             url.as_deref(),
-            Some("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-small.bin")
+            Some(
+                "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
+            )
         );
         c.whisper_model = "/models/custom.bin".into();
         assert_eq!(
