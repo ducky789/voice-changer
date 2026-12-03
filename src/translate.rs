@@ -263,6 +263,8 @@ pub struct Translator {
     pub model_path: PathBuf,
     /// Where the ggml backend plugins were loaded from.
     backends: PathBuf,
+    /// Layers that ended up on the GPU (when it has a GPU backend).
+    gpu_layers: i32,
 }
 
 // SAFETY: the llama.cpp handles are only touched while holding `inner`.
@@ -298,12 +300,6 @@ impl Translator {
             (api.backend_load_all_from_path)(backends_c.as_ptr());
             (api.backend_init)();
 
-            let mut mp = (api.model_default_params)();
-            mp.n_gpu_layers = cfg.gpu_layers;
-            let model = (api.model_load_from_file)(model_c.as_ptr(), mp);
-            if model.is_null() {
-                bail!("failed to load {}", model_path.display());
-            }
             let mut cp = (api.context_default_params)();
             cp.n_ctx = N_CTX;
             cp.n_batch = N_CTX;
@@ -313,11 +309,29 @@ impl Translator {
             };
             cp.n_threads = threads;
             cp.n_threads_batch = threads;
-            let ctx = (api.init_from_model)(model, cp);
-            if ctx.is_null() {
-                (api.model_free)(model);
-                bail!("failed to create a llama.cpp context");
+
+            // The GPU may already hold the whisper models: when the model
+            // or its context does not fit, retry with fewer layers on the
+            // GPU, down to none.
+            let mut loaded = None;
+            for layers in gpu_layer_attempts(cfg.gpu_layers) {
+                let mut mp = (api.model_default_params)();
+                mp.n_gpu_layers = layers;
+                let model = (api.model_load_from_file)(model_c.as_ptr(), mp);
+                if model.is_null() {
+                    continue;
+                }
+                let ctx = (api.init_from_model)(model, cp);
+                if ctx.is_null() {
+                    (api.model_free)(model);
+                    continue;
+                }
+                loaded = Some((model, ctx, layers));
+                break;
             }
+            let Some((model, ctx, gpu_layers)) = loaded else {
+                bail!("failed to load {}", model_path.display());
+            };
             let sampler = (api.sampler_chain_init)((api.sampler_chain_default_params)());
             (api.sampler_chain_add)(sampler, (api.sampler_init_greedy)());
             let vocab = (api.model_get_vocab)(model);
@@ -334,6 +348,7 @@ impl Translator {
                 style: prompt_style(&model_path.to_string_lossy()),
                 model_path: model_path.to_path_buf(),
                 backends,
+                gpu_layers,
             })
         }
     }
@@ -455,8 +470,31 @@ impl Translator {
                 f.starts_with("libggml-vulkan") || f.starts_with("libggml-cuda")
             })
         });
-        format!("llama.cpp ({name}{})", if gpu { ", GPU" } else { "" })
+        let place = match (gpu, self.gpu_layers) {
+            (false, _) | (true, 0) => String::new(),
+            (true, n) if !(0..99).contains(&n) => ", GPU".into(),
+            (true, n) => format!(", GPU {n} 層"),
+        };
+        format!("llama.cpp ({name}{place})")
     }
+}
+
+/// GPU layer counts to try: the configured one, then halves, then 0 (CPU).
+/// A negative count means all layers, like 99.
+fn gpu_layer_attempts(configured: i32) -> Vec<i32> {
+    let mut n = if configured < 0 { 99 } else { configured };
+    let mut v = vec![n];
+    // Models of interest have fewer than 64 layers: start halving from 32.
+    n = n.min(64);
+    while n > 1 {
+        n /= 2;
+        v.push(n);
+    }
+    if *v.last().unwrap() != 0 {
+        v.push(0);
+    }
+    v.dedup();
+    v
 }
 
 fn path_cstring(p: &Path) -> Result<CString> {
@@ -526,6 +564,14 @@ mod tests {
         let m = messages(PromptStyle::Lfm2EnJp, "en", "ja", "Hello");
         assert_eq!(m[0], ("system", "Translate to Japanese.".into()));
         assert_eq!(m[1], ("user", "Hello".into()));
+    }
+
+    #[test]
+    fn gpu_layer_fallback() {
+        assert_eq!(gpu_layer_attempts(99), vec![99, 32, 16, 8, 4, 2, 1, 0]);
+        assert_eq!(gpu_layer_attempts(10), vec![10, 5, 2, 1, 0]);
+        assert_eq!(gpu_layer_attempts(0), vec![0]);
+        assert_eq!(gpu_layer_attempts(-1)[0], 99);
     }
 
     #[test]

@@ -93,6 +93,7 @@ whisper-rs は whisper.cpp と一緒に **ggml を静的にリンク**する。l
 - 構造体(`llama_model_params` など)の定義は、ビルド時に bindgen で **同じビルドの `llama.h`** から生成する(build.rs、環境変数 `VVCHANGER_LLAMA_INCLUDE`)。関数は `libloading` で解決する。
 - ggml のバックエンドは `ggml_backend_load_all_from_path` で `bin/`(無ければ `lib/`)から読み込む。CPU は実行時に CPU の世代を判定して最適なものが選ばれる。
 - 翻訳器はプロセスで 1 つ。読み込みに成功したものだけを覚える。読み込み直後に一度翻訳しておく(GPU のシェーダーのコンパイルなど)。
+- GPU 版では `translate.gpu_layers`(既定 99 = 全層)を GPU に載せる。GPU のメモリが足りずにモデルかコンテキストを作れなかったら、層の数を半分ずつ減らして(32, 16, … , 0 = CPU のみ)作り直す。GTX 1650(4GB)で whisper を 2 つ(kotoba + large-v3-turbo)載せたときは 16 層になり、翻訳 1 文が約 2 秒だった(VRAM 使用量は約 3.6GB)。実際の層の数はログの「翻訳: llama.cpp (…, GPU 16 層)」でわかる。
 - 推論は貪欲法。1 文ごとに KV キャッシュを消す(文脈は引き継がない)。最大 256 トークン、コンテキスト 2048。
 - プロンプトはモデル名で切り替える。
 
