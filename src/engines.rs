@@ -111,8 +111,21 @@ pub fn voicevox_label(cfg: &Config) -> String {
 
 pub const WHISPER_SAMPLE_RATE: u32 = 16000;
 
+/// The whisper.cpp backend compiled into this build.
+pub const ACCELERATION: &str = if cfg!(feature = "cuda") {
+    "CUDA"
+} else if cfg!(feature = "vulkan") {
+    "Vulkan"
+} else {
+    "CPU"
+};
+
 pub struct Whisper {
-    ctx: WhisperContext,
+    // The state keeps the model alive too; held here for clarity.
+    _ctx: WhisperContext,
+    /// Working buffers of whisper. Kept and reused: creating a state
+    /// allocates GPU buffers and the first inference on it is slow.
+    state: Mutex<WhisperState>,
     pub model_path: PathBuf,
 }
 
@@ -139,21 +152,43 @@ pub fn whisper(cfg: &Config, progress: &dyn Fn(String)) -> Result<Arc<Whisper>> 
     let path_str = path
         .to_str()
         .ok_or_else(|| anyhow!("non UTF-8 model path"))?;
-    let ctx = WhisperContext::new_with_params(path_str, WhisperContextParameters::default())
+    let mut params = WhisperContextParameters::default();
+    params
+        .use_gpu(cfg.whisper_use_gpu)
+        .gpu_device(cfg.whisper_gpu_device)
+        .flash_attn(cfg.whisper_flash_attn);
+    let ctx = WhisperContext::new_with_params(path_str, params)
         .map_err(|e| anyhow!("failed to load whisper model {}: {e}", path.display()))?;
+    let state = ctx
+        .create_state()
+        .map_err(|e| anyhow!("failed to create whisper state: {e}"))?;
     let w = Arc::new(Whisper {
-        ctx,
+        _ctx: ctx,
+        state: Mutex::new(state),
         model_path: path,
     });
+    // The first inference compiles GPU kernels / shaders and sets up
+    // buffers, which can take seconds; do it now rather than on the user's
+    // first utterance.
+    progress("whisper を準備しています…".into());
+    w.transcribe(
+        &vec![0.0; WHISPER_SAMPLE_RATE as usize],
+        &cfg.language,
+        cfg.whisper_threads,
+    )?;
     *slot = Some(w.clone());
     Ok(w)
 }
 
 impl Whisper {
-    pub fn new_state(&self) -> Result<WhisperState> {
-        self.ctx
-            .create_state()
-            .map_err(|e| anyhow!("failed to create whisper state: {e}"))
+    /// Transcribes 16 kHz mono samples.
+    pub fn transcribe(&self, samples_16k: &[f32], language: &str, threads: u16) -> Result<String> {
+        transcribe_with(
+            &mut self.state.lock().unwrap(),
+            samples_16k,
+            language,
+            threads,
+        )
     }
 
     pub fn label(&self) -> String {
@@ -162,12 +197,11 @@ impl Whisper {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        format!("whisper.cpp ({name})")
+        format!("whisper.cpp ({name}, {})", ACCELERATION)
     }
 }
 
-/// Transcribes 16 kHz mono samples.
-pub fn transcribe(
+fn transcribe_with(
     state: &mut WhisperState,
     samples_16k: &[f32],
     language: &str,

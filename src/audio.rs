@@ -429,7 +429,7 @@ fn spawn_stt(
     events: Sender<Event>,
 ) {
     thread::spawn(move || {
-        let mut state = None;
+        let mut whisper = None;
         for samples in rx {
             let snapshot = cfg.lock().unwrap().clone();
             if let Some(dir) = std::env::var_os("VVCHANGER_DUMP_DIR") {
@@ -439,21 +439,18 @@ fn spawn_stt(
                     let _ = std::fs::write(std::path::Path::new(&dir).join(name), wav);
                 }
             }
-            if state.is_none() {
+            if whisper.is_none() {
                 let log = |msg: String| {
                     let _ = events.send(Event::Log(Level::Info, msg));
                 };
-                state = engines::whisper(&snapshot, &log)
-                    .and_then(|w| w.new_state())
+                whisper = engines::whisper(&snapshot, &log)
                     .map_err(|e| {
                         let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));
                     })
                     .ok();
             }
-            let result = match state.as_mut() {
-                Some(st) => {
-                    engines::transcribe(st, &samples, &snapshot.language, snapshot.whisper_threads)
-                }
+            let result = match whisper.as_ref() {
+                Some(w) => w.transcribe(&samples, &snapshot.language, snapshot.whisper_threads),
                 None => {
                     meters.pending.fetch_sub(1, Ordering::Relaxed);
                     continue;

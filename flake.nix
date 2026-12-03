@@ -12,13 +12,16 @@
         "aarch64-linux"
       ];
 
-      # VOICEVOX's voice models and its ONNX Runtime build are unfree.
+      # VOICEVOX's voice models and its ONNX Runtime build are unfree, and so
+      # is the CUDA toolkit used by the CUDA build.
       unfree = [
         "voicevox-core"
         "voicevox-models"
         "voicevox-onnxruntime"
       ];
-      allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) unfree;
+      isUnfreeCuda =
+        pkg: lib.any (l: (l.shortName or "") == "CUDA EULA") (lib.toList (pkg.meta.license or [ ]));
+      allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) unfree || isUnfreeCuda pkg;
 
       forAllSystems =
         f:
@@ -38,22 +41,40 @@
         pkgs: nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 (import ./nix/ggml-flags.nix);
 
       mkPackages = pkgs: rec {
-        vvchanger = pkgs.callPackage ./nix/package.nix { };
         open-jtalk-dict = pkgs.callPackage ./nix/open-jtalk-dict.nix { };
-        vvchanger-full = pkgs.callPackage ./nix/full.nix { inherit vvchanger open-jtalk-dict; };
+        withVoicevox = vvchanger: pkgs.callPackage ./nix/full.nix { inherit vvchanger open-jtalk-dict; };
+
+        # whisper on the CPU / NVIDIA CUDA / any Vulkan GPU, without VOICEVOX.
+        vvchanger = pkgs.callPackage ./nix/package.nix { };
+        vvchanger-cuda-unwrapped = pkgs.callPackage ./nix/package.nix { acceleration = "cuda"; };
+        vvchanger-vulkan-unwrapped = pkgs.callPackage ./nix/package.nix { acceleration = "vulkan"; };
+
+        # The same with VOICEVOX CORE: these are what you run.
+        vvchanger-full = withVoicevox vvchanger;
+        vvchanger-cuda = withVoicevox vvchanger-cuda-unwrapped;
+        vvchanger-vulkan = withVoicevox vvchanger-vulkan-unwrapped;
         default = vvchanger-full;
       };
     in
     {
-      packages = forAllSystems mkPackages;
+      packages = forAllSystems (pkgs: removeAttrs (mkPackages pkgs) [ "withVoicevox" ]);
 
-      apps = forAllSystems (pkgs: {
-        default = {
-          type = "app";
-          program = lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.vvchanger-full;
-          meta.description = "Run vvc";
-        };
-      });
+      apps = forAllSystems (
+        pkgs:
+        let
+          p = self.packages.${pkgs.stdenv.hostPlatform.system};
+          app = pkg: desc: {
+            type = "app";
+            program = lib.getExe pkg;
+            meta.description = desc;
+          };
+        in
+        {
+          default = app p.vvchanger-full "Run vvc (whisper on the CPU)";
+          cuda = app p.vvchanger-cuda "Run vvc with whisper on an NVIDIA GPU (CUDA)";
+          vulkan = app p.vvchanger-vulkan "Run vvc with whisper on a Vulkan GPU";
+        }
+      );
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {

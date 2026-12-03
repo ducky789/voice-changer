@@ -46,9 +46,10 @@ whisper.cpp と VOICEVOX CORE はどちらも **プロセス内に組み込む**
   - `.bin` のパスを書くと、そのファイルを使う(ダウンロードしない)。
 - 読み込みに成功したモデルだけを覚えておく(失敗したら再試行できるようにするため)。
 - 推論は貪欲法(greedy)、温度 0、発話ごとに文脈を引き継がない(`no_context`)。1.1 秒より短い音声は無音で埋める。
+- 読み込み直後に 1 秒の無音で一度推論しておく(ウォームアップ)。GPU 版は初回の推論でカーネルやシェーダーのコンパイル、GPU メモリの確保に数秒かかるため、最初の発話が遅れないようにする。whisper の作業領域(state)は 1 つだけ作り、ウォームアップと本番で使い回す。
 - スレッド数は `whisper_threads`(0 なら CPU コア数、最大 8)。
 - **CPU 最適化**: Nix のコンパイララッパーは `-march=native` を外すので、そのままだと SIMD 無しでビルドされて遅い。flake では x86_64 向けに AVX2/FMA/F16C(x86-64-v3、Haswell 以降)を明示し、OpenMP も有効にしている。
-- GPU 版は Cargo feature `cuda` / `vulkan` でビルドできる(flake には未収録)。
+- **GPU 版**: Cargo feature `cuda`(NVIDIA)または `vulkan`(Vulkan ドライバのある GPU)でビルドすると、whisper の推論を GPU で行う。flake にはどちらのパッケージもある(8 章)。GPU が使えないときは CPU で動く。ログ欄の「音声認識: whisper.cpp (ggml-small.bin, CUDA)」のように、どの方式でビルドされたかが出る。
 
 ### 2.2 VOICEVOX CORE の組み込み
 
@@ -200,6 +201,9 @@ output_device = "alsa:pipewire"
 voicevox_cpu_threads = 0            # 0 = ライブラリの既定
 whisper_model = "small"             # モデル名、または .bin ファイルのパス
 whisper_threads = 0                 # 0 = 自動
+whisper_use_gpu = true              # GPU 版のとき GPU を使う
+whisper_gpu_device = 0              # GPU が複数あるときの番号
+whisper_flash_attn = true           # 既定: GPU 版はオン、CPU 版はオフ(CPU では遅くなる)
 language = "ja"
 style_id = 3
 ignore_phrases = ["ご視聴ありがとうございました", "チャンネル登録をお願いします"]
@@ -227,6 +231,7 @@ half_duplex = true
 | `tiny` | 75MB | 速いが日本語の誤認識が多い。動作確認向け |
 | `base` | 142MB | |
 | `small`(既定) | 466MB | CPU でも実用的な速さ |
+| `small-q5_1` | 190MB | small の量子化版。GPU で速い |
 | `medium` | 1.5GB | |
 | `large-v3-turbo-q5_0` | 547MB | 精度が高い。CPU では遅め、GPU 向け |
 
@@ -277,23 +282,69 @@ vvc [OPTIONS]
 | --- | --- |
 | `packages.<system>.vvchanger` | `vvc` 本体(whisper.cpp 組み込み、VOICEVOX CORE は含まない) |
 | `packages.<system>.vvchanger-full`(= `default`) | VOICEVOX CORE と Open JTalk 辞書の場所を設定したラッパー付き |
+| `packages.<system>.vvchanger-cuda` | whisper を NVIDIA GPU(CUDA)で動かす版。VOICEVOX CORE 付き |
+| `packages.<system>.vvchanger-vulkan` | whisper を Vulkan で動かす版(NVIDIA / AMD / Intel)。VOICEVOX CORE 付き |
+| `packages.<system>.vvchanger-cuda-unwrapped` / `vvchanger-vulkan-unwrapped` | 上の 2 つの VOICEVOX CORE 無し版 |
 | `packages.<system>.open-jtalk-dict` | Open JTalk 辞書 1.11 |
-| `apps.<system>.default` | `nix run` で `vvc` を起動 |
+| `apps.<system>.default` / `cuda` / `vulkan` | `nix run .`、`nix run .#cuda`、`nix run .#vulkan` で起動 |
 | `devShells.<system>.default` | Rust ツールチェーン、`pkg-config`、`alsa-lib`、`cmake`、libclang。VOICEVOX CORE と ggml の環境変数も設定済み |
 | `nixosModules.default` | `vvc` のインストール |
 | `overlays.default` | `pkgs.vvchanger`、`pkgs.vvchanger-full` を追加 |
 
-対象システム: `x86_64-linux`, `aarch64-linux`。VOICEVOX の音声モデルと ONNX Runtime は unfree なので、flake 内部では該当パッケージだけ unfree を許可している。
+対象システム: `x86_64-linux`, `aarch64-linux`。VOICEVOX の音声モデルと ONNX Runtime、CUDA ツールキットは unfree なので、flake 内部では該当パッケージだけ unfree を許可している。
 
-### 8.2 すぐ試す
+### 8.2 GPU 版
+
+| 版 | 対応 GPU | ビルド | 備考 |
+| --- | --- | --- | --- |
+| CUDA | NVIDIA | CUDA ツールキット(unfree、数 GB)が必要。時間がかかる | 一般に最速 |
+| Vulkan | Vulkan ドライバのある GPU | 軽い | NVIDIA でも動く。CUDA よりやや遅いことが多い |
+
+- どちらも実行時に `/run/opengl-driver` の GPU ドライバを使う(NixOS では `hardware.graphics.enable = true;`、NVIDIA ならプロプライエタリドライバが必要)。
+- **Vulkan 版の GPU の選び方**: 内蔵 GPU と NVIDIA GPU の両方があるノート PC では、Vulkan から見える GPU が環境によって違う。
+  - `VK_ICD_FILENAMES` が設定されていると、そこに書かれたドライバしか見えない。NVIDIA を使うには `VK_ICD_FILENAMES=/run/opengl-driver/share/vulkan/icd.d/nvidia_icd.json vvc` のように起動する。
+  - 複数見えているときは設定 `whisper_gpu_device` で番号を選ぶ。
+- 実測(3.5 秒の音声の認識時間。GTX 1650 / Ryzen 内蔵 GPU / CPU 16 スレッド。ウォームアップ後):
+
+| 実行場所 | small(F16) | small-q5_1(量子化) |
+| --- | --- | --- |
+| CPU | 2.1 秒 | — |
+| Vulkan(AMD 内蔵 GPU) | 0.96 秒 | — |
+| Vulkan(GTX 1650) | **0.32 秒** | **0.28 秒** |
+| CUDA(GTX 1650) | 1.25 秒 | 0.50 秒 |
+
+- **GTX 1650 では Vulkan 版が最速**。GTX 1650 はテンソルコアが無く、F16 モデルの行列計算を cuBLAS で行う CUDA 版は遅くなる。テンソルコアのある RTX 系では CUDA 版のほうが速い可能性がある(未計測)。
+- 量子化モデル(`small-q5_1` など)はファイルが小さく(190MB)、GPU では速い。精度は F16 とほぼ同じだった(上の例では同じ結果)。
+- CUDA 版は既定で nixpkgs の `cudaCapabilities` に従い、多くの GPU 世代向けにコンパイルするので非常に時間がかかる。自分の GPU の世代だけに絞ると速い。
+
+| GPU | アーキテクチャ |
+| --- | --- |
+| GTX 16xx / RTX 20xx | `75` |
+| RTX 30xx | `86` |
+| RTX 40xx | `89` |
+| RTX 50xx | `120` |
+
+```sh
+# GTX 1650 向けに CUDA 版をビルドして起動する例
+nix run --impure --expr 'let f = builtins.getFlake (toString ./.); in
+  f.packages.x86_64-linux.vvchanger-cuda.override (o: { vvchanger = o.vvchanger.override { cudaArchitectures = "75"; }; })'
+```
+
+NixOS では `services.vvchanger.cudaArchitectures` で指定する(8.4)。
+
+- nixpkgs の既定の CUDA は 13 系で、**Turing(GTX 16xx / RTX 20xx)より古い GPU には対応していない**。GTX 10xx などでは CUDA 12 でビルドする(`vvchanger.override { cudaPackages = pkgs.cudaPackages_12; cudaArchitectures = "61"; }`)か、Vulkan 版を使う。
+- whisper-rs-sys は CUDA 13 で無くなった `libculibos` を常にリンクしようとするので、ビルド時だけ空のライブラリで代用している。
+
+### 8.3 すぐ試す
 
 ```sh
 nix run .                                   # TUI を起動(初回は whisper の small モデルを約 470MB ダウンロード)
 nix run . -- --say "こんにちは" --wav test.wav
 nix run . -- --transcribe test.wav
+nix run .#vulkan                            # whisper を GPU(Vulkan)で動かす
 ```
 
-### 8.3 NixOS モジュール
+### 8.4 NixOS モジュール
 
 ```nix
 {
@@ -308,7 +359,13 @@ nix run . -- --transcribe test.wav
           nixpkgs.config.allowUnfreePredicate = pkg:
             builtins.elem (lib.getName pkg) [ "voicevox-core" "voicevox-models" "voicevox-onnxruntime" ];
 
-          services.vvchanger.enable = true;
+          services.vvchanger = {
+            enable = true;
+            acceleration = "cuda";      # null(CPU) / "cuda" / "vulkan"
+            cudaArchitectures = "75";   # 自分の GPU だけ(GTX 1650 なら 75)
+          };
+          # CUDA を使う場合は CUDA パッケージも unfree として許可する
+          # (例: nixpkgs.config.allowUnfree = true;)
         })
       ];
     };
@@ -319,7 +376,11 @@ nix run . -- --transcribe test.wav
 | オプション | 既定値 | 説明 |
 | --- | --- | --- |
 | `services.vvchanger.enable` | `false` | `vvc` を `environment.systemPackages` に入れる |
-| `services.vvchanger.package` | VOICEVOX CORE 付きの vvc | インストールするパッケージ |
+| `services.vvchanger.acceleration` | `null` | whisper を動かす場所: `null`(CPU)、`"cuda"`、`"vulkan"` |
+| `services.vvchanger.cudaArchitectures` | `null` | CUDA 版のコンパイル対象(例: `"75"`)。`null` なら nixpkgs の `cudaCapabilities` |
+| `services.vvchanger.package` | 上の設定に従う VOICEVOX CORE 付きの vvc | インストールするパッケージ |
+
+`acceleration` を設定すると `hardware.graphics.enable` も既定でオンになる。
 
 ## 9. テスト
 
@@ -329,7 +390,6 @@ nix run . -- --transcribe test.wav
 
 ## 10. 今後の拡張候補
 
-- GPU(CUDA / Vulkan)版の whisper を flake のパッケージとして用意する
 - 実行時に CPU を判定して SIMD の種類を選ぶ(今は x86-64-v3 固定)
 - sherpa-onnx などの逐次認識エンジンへの切り替え(話している途中から認識して遅延を減らす)
 - VOICEVOX のユーザー辞書の編集

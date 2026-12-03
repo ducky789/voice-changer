@@ -173,15 +173,9 @@ fn transcribe(config: &Config, path: &std::path::Path) -> Result<()> {
     let samples = dsp::resample(&samples, rate, engines::WHISPER_SAMPLE_RATE);
     let started = std::time::Instant::now();
     let whisper = engines::whisper(config, &|msg| eprintln!("{msg}"))?;
-    let mut state = whisper.new_state()?;
-    eprintln!("{}: loaded in {:.2?}", whisper.label(), started.elapsed());
+    eprintln!("{}: ready in {:.2?}", whisper.label(), started.elapsed());
     let started = std::time::Instant::now();
-    let text = engines::transcribe(
-        &mut state,
-        &samples,
-        &config.language,
-        config.whisper_threads,
-    )?;
+    let text = whisper.transcribe(&samples, &config.language, config.whisper_threads)?;
     eprintln!(
         "{:.2}s of audio in {:.2?}",
         samples.len() as f32 / engines::WHISPER_SAMPLE_RATE as f32,

@@ -71,6 +71,13 @@ pub struct Config {
     pub whisper_model: String,
     /// whisper inference threads; 0 = automatic.
     pub whisper_threads: u16,
+    /// Use the GPU when this build supports one (CUDA / Vulkan builds).
+    pub whisper_use_gpu: bool,
+    /// GPU index when several are available (e.g. iGPU + discrete GPU).
+    pub whisper_gpu_device: i32,
+    /// Flash attention in whisper. Defaults to on for GPU builds, where it
+    /// is usually faster, and off on the CPU, where it is slower.
+    pub whisper_flash_attn: bool,
     pub language: String,
     pub style_id: u32,
     /// Recognition results consisting only of these phrases are dropped
@@ -90,6 +97,9 @@ impl Default for Config {
             voicevox_cpu_threads: 0,
             whisper_model: "small".into(),
             whisper_threads: 0,
+            whisper_use_gpu: true,
+            whisper_gpu_device: 0,
+            whisper_flash_attn: cfg!(any(feature = "cuda", feature = "vulkan")),
             language: "ja".into(),
             style_id: 3,
             ignore_phrases: vec![

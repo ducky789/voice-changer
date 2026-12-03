@@ -10,7 +10,7 @@
 }:
 
 symlinkJoin {
-  pname = "vvchanger-full";
+  pname = "${vvchanger.pname}-full";
   inherit (vvchanger) version;
   paths = [ vvchanger ];
   nativeBuildInputs = [ makeWrapper ];
