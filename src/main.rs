@@ -4,6 +4,7 @@ mod config;
 mod dsp;
 mod engines;
 mod foreign_tts;
+mod listen;
 mod translate;
 mod ui;
 mod vvcore;

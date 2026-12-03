@@ -12,6 +12,7 @@
   pkg-config,
   cmake,
   alsa-lib,
+  pipewire,
   llama-cpp,
   sherpa-onnx,
   autoAddDriverRunpath,
@@ -68,6 +69,7 @@ rustPlatform.buildRustPackage {
 
   buildInputs = [
     alsa-lib
+    pipewire
   ]
   ++ lib.optionals cuda [
     cudaPackages.cuda_cudart

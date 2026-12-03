@@ -96,6 +96,7 @@
             rust-analyzer
             pkg-config
             alsa-lib
+            pipewire
             cmake
             rustPlatform.bindgenHook
           ];

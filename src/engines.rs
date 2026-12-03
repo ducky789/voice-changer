@@ -129,18 +129,26 @@ pub struct Whisper {
     pub model_path: PathBuf,
 }
 
-/// Only a successfully loaded model is cached, so a failed download can be
-/// retried.
-static WHISPER: Mutex<Option<Arc<Whisper>>> = Mutex::new(None);
+/// Loaded models (the mic's and the listening side's, which may be the
+/// same). Only successfully loaded models are cached, so a failed download
+/// can be retried.
+static WHISPERS: Mutex<Vec<Arc<Whisper>>> = Mutex::new(Vec::new());
 
-/// Returns the loaded whisper model, downloading it first when it is given
-/// by name and not cached yet. `progress` receives status messages.
+/// Returns the whisper model for the user's own speech.
 pub fn whisper(cfg: &Config, progress: &dyn Fn(String)) -> Result<Arc<Whisper>> {
-    let mut slot = WHISPER.lock().unwrap();
-    if let Some(w) = slot.as_ref() {
+    whisper_model(cfg, &cfg.whisper_model, progress)
+}
+
+/// Returns the loaded whisper model `name` (see
+/// [`crate::config::whisper_model_location`]), downloading it first when
+/// it is given by name and not cached yet. `progress` receives status
+/// messages.
+pub fn whisper_model(cfg: &Config, name: &str, progress: &dyn Fn(String)) -> Result<Arc<Whisper>> {
+    let mut cache = WHISPERS.lock().unwrap();
+    let (path, url) = crate::config::whisper_model_location(name);
+    if let Some(w) = cache.iter().find(|w| w.model_path == path) {
         return Ok(w.clone());
     }
-    let (path, url) = cfg.whisper_model_location();
     if !path.exists() {
         let url = url.ok_or_else(|| anyhow!("whisper model not found: {}", path.display()))?;
         download(&url, &path, progress).with_context(|| format!("failed to download {url}"))?;
@@ -176,12 +184,12 @@ pub fn whisper(cfg: &Config, progress: &dyn Fn(String)) -> Result<Arc<Whisper>> 
         &cfg.language,
         cfg.whisper_threads,
     )?;
-    *slot = Some(w.clone());
+    cache.push(w.clone());
     Ok(w)
 }
 
 impl Whisper {
-    /// Transcribes 16 kHz mono samples.
+    /// Transcribes 16 kHz mono samples spoken in `language`.
     pub fn transcribe(&self, samples_16k: &[f32], language: &str, threads: u16) -> Result<String> {
         transcribe_with(
             &mut self.state.lock().unwrap(),
@@ -189,6 +197,17 @@ impl Whisper {
             language,
             threads,
         )
+    }
+
+    /// Transcribes 16 kHz mono samples in any language and returns the text
+    /// with the detected language code (`en`, `ja`, ...).
+    pub fn transcribe_detect(&self, samples_16k: &[f32], threads: u16) -> Result<(String, String)> {
+        let mut state = self.state.lock().unwrap();
+        let text = transcribe_with(&mut state, samples_16k, "auto", threads)?;
+        let lang = whisper_rs::get_lang_str(state.full_lang_id_from_state())
+            .unwrap_or("")
+            .to_string();
+        Ok((text, lang))
     }
 
     pub fn label(&self) -> String {

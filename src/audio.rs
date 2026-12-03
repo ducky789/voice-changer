@@ -43,6 +43,8 @@ pub enum Event {
     VoicevoxReady(bool),
     WhisperReady(bool),
     TranslatorReady(bool),
+    /// A line of the earphone subtitles.
+    Subtitle(crate::listen::Subtitle),
     Styles(Vec<crate::engines::Style>),
     StreamError(String),
 }
@@ -63,6 +65,11 @@ impl Meters {
         let _ = cell.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
             (value > f32::from_bits(old)).then_some(value.to_bits())
         });
+    }
+
+    /// Records the peak of a block of captured audio.
+    pub fn record_input_peak(&self, peak: f32) {
+        Self::store_max(&self.in_peak, peak);
     }
 
     /// Returns and resets the input / output peaks since the last call.
@@ -385,7 +392,7 @@ where
     Ok(stream)
 }
 
-fn spawn_vad(
+pub(crate) fn spawn_vad(
     mut cons: ringbuf::HeapCons<f32>,
     rate: u32,
     cfg: Arc<Mutex<Config>>,

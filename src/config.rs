@@ -63,6 +63,39 @@ pub const ENV_LLAMA_DIR: &str = "VVCHANGER_LLAMA_CPP";
 pub const ENV_SHERPA_DIR: &str = "VVCHANGER_SHERPA_ONNX";
 pub const ENV_KOKORO_DIR: &str = "VVCHANGER_KOKORO";
 
+/// Default whisper model for the listening side: it must handle any
+/// language (kotoba-whisper only knows Japanese).
+pub const DEFAULT_LISTEN_WHISPER_MODEL: &str = if cfg!(any(feature = "cuda", feature = "vulkan")) {
+    "large-v3-turbo-q5_0"
+} else {
+    "small"
+};
+
+/// Live subtitles of what plays in the earphones: recognized in any
+/// language and translated into `language` when it is another language.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct ListenConfig {
+    /// Listen when vvc starts (the e key toggles it).
+    pub enabled: bool,
+    /// PipeWire node to listen to: empty = the default output (what plays
+    /// in the earphones), `monitor:<sink name>` = what plays on that sink,
+    /// any other node name = that capture source (e.g. a phone line input).
+    pub source: String,
+    /// Multilingual whisper model (name or `.bin` path).
+    pub whisper_model: String,
+}
+
+impl Default for ListenConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            source: String::new(),
+            whisper_model: DEFAULT_LISTEN_WHISPER_MODEL.into(),
+        }
+    }
+}
+
 /// Speech synthesis for the translated speech (Kokoro via sherpa-onnx).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -233,6 +266,7 @@ pub struct Config {
     pub vad: VadConfig,
     pub translate: TranslateConfig,
     pub foreign_tts: ForeignTtsConfig,
+    pub listen: ListenConfig,
 }
 
 impl Default for Config {
@@ -260,6 +294,7 @@ impl Default for Config {
             vad: VadConfig::default(),
             translate: TranslateConfig::default(),
             foreign_tts: ForeignTtsConfig::default(),
+            listen: ListenConfig::default(),
         }
     }
 }
@@ -317,13 +352,9 @@ impl Config {
 
     /// Where the whisper model lives, and the URL to fetch it from when it
     /// is given by name.
+    #[cfg(test)]
     pub fn whisper_model_location(&self) -> (PathBuf, Option<String>) {
-        let m = self.whisper_model.trim();
-        if m.contains('/') || m.ends_with(".bin") {
-            return (PathBuf::from(m), None);
-        }
-        let file = format!("ggml-{m}.bin");
-        (models_dir().join(file), Some(whisper_model_url(m)))
+        whisper_model_location(&self.whisper_model)
     }
 
     /// The llama.cpp installation used for translation.
@@ -360,6 +391,17 @@ impl Config {
         let t = text.trim();
         t.is_empty() || self.ignore_phrases.iter().any(|p| p.trim() == t)
     }
+}
+
+/// Where whisper model `name` (a model name or a `.bin` path) lives, and the
+/// URL to fetch it from when it is given by name.
+pub fn whisper_model_location(name: &str) -> (PathBuf, Option<String>) {
+    let m = name.trim();
+    if m.contains('/') || m.ends_with(".bin") {
+        return (PathBuf::from(m), None);
+    }
+    let file = format!("ggml-{m}.bin");
+    (models_dir().join(file), Some(whisper_model_url(m)))
 }
 
 /// A directory from the config, else from an environment variable.

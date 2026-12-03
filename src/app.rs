@@ -11,6 +11,7 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use crate::audio::{self, DeviceEntry, Event, Level, Meters, Session};
 use crate::config::Config;
 use crate::engines::Style;
+use crate::listen::{Listener, Subtitle};
 use crate::{dsp, foreign_tts};
 
 const MAX_LOG: usize = 500;
@@ -185,6 +186,14 @@ fn on_off(v: f64) -> String {
     if v >= 0.5 { "オン" } else { "オフ" }.into()
 }
 
+/// Subtitle lines kept for the panel.
+const MAX_SUBTITLES: usize = 200;
+
+pub struct SubtitleLine {
+    pub time: String,
+    pub sub: Subtitle,
+}
+
 pub struct LogLine {
     pub time: String,
     pub level: Level,
@@ -202,6 +211,9 @@ pub struct App {
     pub focus: Focus,
     pub cursor: [usize; 4],
     pub session: Option<Session>,
+    /// Earphone subtitles (independent of the conversion session).
+    pub listener: Option<Listener>,
+    pub subtitles: VecDeque<SubtitleLine>,
     pub meters: Arc<Meters>,
     pub muted: Arc<AtomicBool>,
     pub logs: VecDeque<LogLine>,
@@ -234,6 +246,8 @@ impl App {
             focus: Focus::Voice,
             cursor: [0; 4],
             session: None,
+            listener: None,
+            subtitles: VecDeque::new(),
             meters: Arc::new(Meters::default()),
             muted: Arc::new(AtomicBool::new(false)),
             logs: VecDeque::new(),
@@ -253,6 +267,9 @@ impl App {
         app.refresh_devices();
         audio::spawn_voicevox_init(app.cfg.clone(), app.events_tx.clone());
         audio::spawn_whisper_init(app.cfg.clone(), app.events_tx.clone());
+        if app.config().listen.enabled {
+            app.start_listening();
+        }
         app
     }
 
@@ -322,6 +339,24 @@ impl App {
                 }
                 Event::VoicevoxReady(ok) => self.voicevox_ok = Some(ok),
                 Event::WhisperReady(ok) => self.whisper_ok = Some(ok),
+                Event::Subtitle(sub) => {
+                    let line = match &sub.translation {
+                        Some(t) => format!("[{}] {} → {t}", sub.lang, sub.text),
+                        None => format!("[{}] {}", sub.lang, sub.text),
+                    };
+                    // To the log file only; the panel shows the subtitles.
+                    eprintln!(
+                        "{} [字幕] {line}",
+                        chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+                    );
+                    if self.subtitles.len() >= MAX_SUBTITLES {
+                        self.subtitles.pop_front();
+                    }
+                    self.subtitles.push_back(SubtitleLine {
+                        time: chrono::Local::now().format("%H:%M:%S").to_string(),
+                        sub,
+                    });
+                }
                 Event::TranslatorReady(ok) => {
                     self.translate_ok = Some(ok);
                     self.translate_loading = false;
@@ -373,6 +408,28 @@ impl App {
                 self.log(Level::Info, "状態", msg);
             }
             Err(e) => self.log(Level::Error, "音声", format!("開始できません: {e:#}")),
+        }
+    }
+
+    pub fn start_listening(&mut self) {
+        if self.listener.is_some() {
+            return;
+        }
+        match Listener::start(self.cfg.clone(), self.events_tx.clone()) {
+            Ok(l) => {
+                let msg = format!("聞き取り開始: {}", l.source);
+                self.listener = Some(l);
+                self.config().listen.enabled = true;
+                self.log(Level::Info, "状態", msg);
+            }
+            Err(e) => self.log(Level::Error, "聞き取り", format!("開始できません: {e:#}")),
+        }
+    }
+
+    pub fn stop_listening(&mut self) {
+        if self.listener.take().is_some() {
+            self.config().listen.enabled = false;
+            self.log(Level::Info, "状態", "聞き取り停止");
         }
     }
 
@@ -582,6 +639,13 @@ impl App {
                     "翻訳オフ".into()
                 };
                 self.log(Level::Info, "状態", msg);
+            }
+            KeyCode::Char('e') => {
+                if self.listener.is_some() {
+                    self.stop_listening()
+                } else {
+                    self.start_listening()
+                }
             }
             KeyCode::Char('s') => self.save(),
             KeyCode::Char('?') => self.show_help = true,

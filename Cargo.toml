@@ -19,6 +19,7 @@ dirs = "7.0.0"
 hound = "3.5.1"
 libc = "0.2.191"
 libloading = "0.9.1"
+pipewire = { version = "0.10.1", features = ["v0_3_44"] }
 ratatui = "0.30.2"
 ringbuf = "0.6.0"
 serde = { version = "1.0.229", features = ["derive"] }

@@ -12,10 +12,12 @@ use crate::audio::{DeviceEntry, Level};
 const METER_MIN_DB: f32 = -70.0;
 
 pub fn draw(f: &mut Frame, app: &App) {
-    let [header, body, meter, logs, input, help] = Layout::vertical([
+    let show_subs = app.listener.is_some() || !app.subtitles.is_empty();
+    let [header, body, meter, subs, logs, input, help] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(8),
         Constraint::Length(3),
+        Constraint::Length(if show_subs { 10 } else { 0 }),
         Constraint::Length(8),
         Constraint::Length(3),
         Constraint::Length(1),
@@ -58,13 +60,16 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_voices(f, app, voices, style_id);
     draw_params(f, app, params);
     draw_meter(f, app, meter);
+    if show_subs {
+        draw_subtitles(f, app, subs);
+    }
     draw_logs(f, app, logs);
     draw_input(f, app, input);
 
     let keys = if app.editing {
         " Enter:読み上げ  Esc:入力終了"
     } else {
-        " Space:開始/停止 Tab:移動 Enter:決定 ←→:調整 i:文字入力 t:翻訳 x:再生中止 m:ミュート ?:ヘルプ q:終了"
+        " Space:開始/停止 Tab:移動 Enter:決定 ←→:調整 i:文字入力 t:翻訳 e:字幕 x:再生中止 m:ミュート ?:ヘルプ q:終了"
     };
     f.render_widget(Paragraph::new(keys).dark_gray(), help);
 
@@ -305,6 +310,60 @@ fn draw_meter(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Line::from(spans), out);
 }
 
+fn draw_subtitles(f: &mut Frame, app: &App, area: Rect) {
+    let title = match &app.listener {
+        Some(l) => {
+            let ordering = std::sync::atomic::Ordering::Relaxed;
+            let state = if l.meters.vad_active.load(ordering) {
+                "発話中"
+            } else {
+                "待機"
+            };
+            let pending = l.meters.pending.load(ordering);
+            let pending = if pending > 0 {
+                format!(" 処理中 {pending}")
+            } else {
+                String::new()
+            };
+            format!("字幕 (e) ● {} {state}{pending}", l.source)
+        }
+        None => "字幕 (e) 停止中".into(),
+    };
+    let width = area.width.saturating_sub(2).max(1) as usize;
+    let height = area.height.saturating_sub(2) as usize;
+    // Newest at the bottom: take subtitles from the newest until the panel
+    // is full. One takes one row, two with a translation (more when
+    // wrapped).
+    let mut used = 0;
+    let mut blocks: Vec<Vec<Line>> = Vec::new();
+    for s in app.subtitles.iter().rev() {
+        let mut block = vec![Line::from(vec![
+            Span::styled(format!("{} ", s.time), Style::new().dark_gray()),
+            Span::styled(format!("[{}] ", s.sub.lang), Style::new().cyan()),
+            Span::raw(s.sub.text.clone()),
+        ])];
+        if let Some(t) = &s.sub.translation {
+            block.push(Line::from(vec![
+                Span::raw("         → "),
+                Span::styled(t.clone(), Style::new().yellow().bold()),
+            ]));
+        }
+        let rows: usize = block.iter().map(|l| l.width().div_ceil(width).max(1)).sum();
+        if used + rows > height && !blocks.is_empty() {
+            break;
+        }
+        used += rows;
+        blocks.push(block);
+    }
+    let lines: Vec<Line> = blocks.into_iter().rev().flatten().collect();
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block(&title, false)),
+        area,
+    );
+}
+
 fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
     let height = area.height.saturating_sub(2) as usize;
     let lines: Vec<Line> = app
@@ -363,6 +422,7 @@ fn draw_help(f: &mut Frame) {
         Line::from("x            再生中止 (キューも空にする)"),
         Line::from("m            ミュート (認識のみ)"),
         Line::from("t            翻訳して話す (英語の声で読み上げ) のオン / オフ"),
+        Line::from("e            字幕: イヤホンの音を文字にして翻訳する"),
         Line::from("r            デバイス一覧を読み直す (失敗した読み込みも再試行)"),
         Line::from("s            設定を保存"),
         Line::from("q / Ctrl+C   終了 (設定は自動保存)"),
