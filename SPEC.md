@@ -2,9 +2,14 @@
 
 マイクの声を **音声認識(whisper.cpp) → VOICEVOX で再合成** して、別の声で出力デバイスへ流す Rust 製 TUI ボイスチェンジャー。コマンド名は `vvc`。
 
-whisper.cpp と VOICEVOX CORE はどちらも **プロセス内に組み込む**。別に起動するサーバーは無い。
+翻訳機能もある。
 
-> RVC などの「声質変換 AI」は使わない。認識(whisper.cpp)と合成(VOICEVOX)はどちらもニューラルネットのモデルを使うが、すべてローカルで動き、クラウドには何も送らない(初回の whisper モデルのダウンロードを除く)。
+- **翻訳して話す**: 自分の日本語をローカル LLM で英語に翻訳し、英語の合成音声(Kokoro)で出す。
+- **字幕**: イヤホンに流れる音(相手の声)をすべて文字に起こし、設定した言語(`language`)以外なら翻訳して TUI に表示する。
+
+whisper.cpp、VOICEVOX CORE、llama.cpp、sherpa-onnx はすべて **プロセス内で動く**。別に起動するサーバーは無い。
+
+> RVC などの「声質変換 AI」は使わない。認識・翻訳・合成はどれもニューラルネットのモデルを使うが、すべてローカルで動き、クラウドには何も送らない(初回のモデルのダウンロードを除く)。
 
 ## 1. 目的と範囲
 
@@ -12,8 +17,10 @@ whisper.cpp と VOICEVOX CORE はどちらも **プロセス内に組み込む**
 | --- | --- |
 | マイク入力の発話区間を検出し、文字に起こして VOICEVOX の声で読み上げる | 声質をリアルタイムに変える(RVC 等) |
 | 入力・出力デバイス、ボイス(話者・スタイル)、読み上げパラメータを TUI で設定 | GUI |
-| 変換の開始・停止、再生の中止、ミュート | 日本語以外への翻訳 |
-| 文字入力からの読み上げ | HTTP の外部エンジン(voicevox-engine、whisper-server)との連携 |
+| 変換の開始・停止、再生の中止、ミュート | 英語以外の言語での読み上げ(翻訳はできるが、合成は英語のみ) |
+| 文字入力からの読み上げ | HTTP の外部エンジン(voicevox-engine、whisper-server)やクラウドの翻訳 API との連携 |
+| 自分の声を英語に翻訳して読み上げる | 相手の声の翻訳を読み上げる(字幕表示のみ) |
+| イヤホンの音の文字起こしと翻訳(字幕) | |
 | NixOS 向け flake | Windows / macOS 向けのパッケージ |
 
 想定用途は通話や配信。出力デバイスに PipeWire の仮想マイク(例: `plan-c-wired.md` の `vc_out`)を選べば、通話アプリにはその声が届く。
@@ -34,7 +41,17 @@ whisper.cpp と VOICEVOX CORE はどちらも **プロセス内に組み込む**
                                                       └──────────────────────┘
 ```
 
+翻訳がオンのときは、TTS ワーカーが VOICEVOX の代わりに「LLM で翻訳 → Kokoro で英語の音声合成」を行う。字幕は変換とは別に動く。
+
+```
+ ┌───────────────────┐ 16kHz f32 ┌─────┐   ┌──────────────────────┐   ┌──────────────┐
+ │ PipeWire キャプチャ │──ring────▶│ VAD │──▶│ whisper (言語を自動判定) │──▶│ LLM で翻訳     │──▶ 字幕パネル
+ │ (既定の出力の monitor)│          └─────┘   └──────────────────────┘   │ (設定言語以外) │
+ └───────────────────┘                                                 └──────────────┘
+```
+
 - **cpal**(ALSA バックエンド)で音声を入出力する。PipeWire 環境では `alsa:pipewire` / `alsa:default` を選ぶと PipeWire に接続される。
+- 字幕の入力だけは **PipeWire に直接**(pipewire-rs)つなぐ。ALSA 経由ではシンク(出力)の monitor を選べないため。
 - 音声データはロックフリーのリングバッファ(`ringbuf`)でスレッド間を渡す。オーディオのコールバックではロックも I/O もしない。
 - UI とワーカーのやり取りは `std::sync::mpsc` のメッセージで行う。
 
@@ -68,7 +85,36 @@ VOICEVOX CORE のディレクトリは次の 2 つのレイアウトに対応す
 | nixpkgs `voicevox-core.wrapped` | `lib/libvoicevox_core.so` | `lib/` | `lib/model/*.vvm` | 別指定 |
 | 公式ダウンローダー | `c_api/lib/libvoicevox_core.so` | `onnxruntime/lib/` | `models/vvms/*.vvm` | `dict/open_jtalk_dic_utf_8-1.11` |
 
-### 2.3 スレッド
+### 2.3 llama.cpp(翻訳)の組み込み
+
+whisper-rs は whisper.cpp と一緒に **ggml を静的にリンク**する。llama.cpp の Rust crate(llama-cpp-sys-2)も ggml を同梱しているので、両方をリンクするとシンボルが衝突してリンクできない(確認済み)。そのため **llama.cpp は VOICEVOX CORE と同じく実行時に `dlopen` で読み込む**。
+
+- nixpkgs の `llama-cpp`(`lib/libllama.so` と自前の共有 ggml、`bin/` に CPU 世代別・GPU の ggml バックエンド)を使う。vvc 本体は ggml のシンボルを動的シンボル表に出さないので、読み込んだ libllama は自分の ggml だけを使う。
+- 構造体(`llama_model_params` など)の定義は、ビルド時に bindgen で **同じビルドの `llama.h`** から生成する(build.rs、環境変数 `VVCHANGER_LLAMA_INCLUDE`)。関数は `libloading` で解決する。
+- ggml のバックエンドは `ggml_backend_load_all_from_path` で `bin/`(無ければ `lib/`)から読み込む。CPU は実行時に CPU の世代を判定して最適なものが選ばれる。
+- 翻訳器はプロセスで 1 つ。読み込みに成功したものだけを覚える。読み込み直後に一度翻訳しておく(GPU のシェーダーのコンパイルなど)。
+- 推論は貪欲法。1 文ごとに KV キャッシュを消す(文脈は引き継がない)。最大 256 トークン、コンテキスト 2048。
+- プロンプトはモデル名で切り替える。
+
+| モデル | プロンプト |
+| --- | --- |
+| `translategemma-*`(既定) | モデルカードの形式。ユーザーの発言 1 つに「You are a professional {原語} ({コード}) to {訳語} ({コード}) translator. …」と本文 |
+| `lfm2-*-enjp-*` | システムプロンプト「Translate to {訳語}.」+ 本文 |
+| それ以外 | システムプロンプト「Translate the user's {原語} text into {訳語}. Reply with the translation only.」+ 本文 |
+
+チャットテンプレートはモデル(GGUF)に入っているものを `llama_chat_apply_template` で適用する。
+
+### 2.4 sherpa-onnx(英語の音声合成)の組み込み
+
+VOICEVOX は日本語しか読めないので、翻訳した英語は **Kokoro-82M**(v0.19、英語、11 声、Apache-2.0)で読み上げる。Kokoro は **sherpa-onnx** の C API で動かし、これも `dlopen` で読み込む。
+
+- nixpkgs の `sherpa-onnx`(`lib/libsherpa-onnx-c-api.so`)を使う。構造体(`SherpaOnnxOfflineTtsConfig` など)は llama.cpp と同じく、ビルド時に `c-api.h` から生成する(`VVCHANGER_SHERPA_INCLUDE`)。
+- モデル(`model.onnx`、`voices.bin`、`tokens.txt`、`espeak-ng-data`)は flake で取得する(`nix/kokoro.nix`)。英語の読み(G2P)は sherpa-onnx に組み込みの espeak-ng が行う。
+- sherpa-onnx は `libonnxruntime.so.1`、VOICEVOX CORE は名前の違う `libvoicevox_onnxruntime.so` を使うので、同じプロセスで衝突しない(確認済み)。
+- 初期化に失敗したらその結果を覚えておき、再起動するまで再試行しない。
+- 話速(`voice.speed_scale`)と音量(`voice.volume_scale`)は VOICEVOX と共通。
+
+### 2.5 スレッド
 
 | スレッド | 役割 |
 | --- | --- |
@@ -79,6 +125,9 @@ VOICEVOX CORE のディレクトリは次の 2 つのレイアウトに対応す
 | TTS ワーカー | VOICEVOX で合成し、出力リングへ書く |
 | cpal 出力コールバック | 出力リングから読み、全チャンネルへ同じ値を書く。空なら無音 |
 | 初期化(2 本) | 起動時に VOICEVOX CORE と whisper モデルを並行して読み込み、結果をヘッダーに出す |
+| 翻訳の初期化 | 翻訳を初めてオンにしたときに、翻訳モデルと Kokoro を読み込む |
+| PipeWire(字幕) | PipeWire のメインループ。受け取った音声を字幕用のリングへ書く |
+| VAD / STT(字幕) | 字幕用の発話区間検出と、認識・翻訳。半二重は効かない |
 
 ## 3. 処理の詳細
 
@@ -113,7 +162,33 @@ VOICEVOX CORE のディレクトリは次の 2 つのレイアウトに対応す
 - 各モデルのメタデータから一覧を作り、`type == "talk"` のスタイルを「話者名 / スタイル名」として並べる。
 - ボイスを変えると、次の合成から新しいスタイル ID が使われる。
 
-### 3.5 遅延の目安
+### 3.5 翻訳して話す
+
+`t` キー(または設定の「翻訳して話す」)でオンにする。オンのとき、認識した文(と文字入力の文)は次のように処理する。
+
+1. `language`(既定 `ja`)から `translate.target`(既定 `en`)へ LLM で翻訳する。空になったら捨てる。
+2. 訳文を Kokoro の英語ボイス(`foreign_tts.speaker`)で合成し、出力デバイスへ流す。
+3. ログ欄に「認識」(原文)、「翻訳」、「再生」(訳文と英語ボイス名)が出る。
+
+- `translate.target` が `language` と同じなら翻訳せず VOICEVOX で読む。`en` 以外にすると、合成できないのでエラーをログに出す。
+- 再生中止、ミュート、半二重は翻訳オフのときと同じように効く。
+
+### 3.6 字幕(イヤホンの音の文字起こしと翻訳)
+
+`e` キーで開始 / 停止する(変換の開始・停止とは独立)。`listen.enabled` がオンなら起動時に始まる。
+
+1. PipeWire に capture ストリームを作り、`listen.source` の音を **16kHz モノラル f32**(変換は PipeWire が行う)で受け取る。
+   - 空(既定): 既定の出力(シンク)の monitor。イヤホンで聞いている音すべて。
+   - `monitor:<シンク名>`: そのシンクの monitor。通話アプリの出力先だけを聞くときなど。
+   - それ以外: そのノード(入力デバイス)。例: スマホの受話音声をつないだ入力。
+2. マイクと同じ VAD(設定値も共通)で発話区間を切り出す。半二重は効かない。
+3. 多言語の whisper モデル(`listen.whisper_model`、既定は GPU 版 `large-v3-turbo-q5_0`、CPU 版 `small`)で、**言語を自動判定**しながら文字に起こす。マイク用と同じモデルなら同じものを共有する(1 つの作業領域を順番に使う)。kotoba-whisper は日本語専用なので字幕には向かない。
+4. 判定した言語が `language` と違えば、LLM で `language` に翻訳する。
+5. 字幕パネルに「時刻 [言語] 原文」と、翻訳があれば「→ 訳文」を出す。ログファイルにも書く。
+
+開始時に、字幕用の whisper モデルと翻訳モデルを裏で読み込んでおく。
+
+### 3.7 遅延の目安
 
 発話の終わりから声が出るまで: `silence_ms`(既定 600ms)+ 認識時間 + 合成時間。
 
@@ -126,12 +201,24 @@ VOICEVOX CORE のディレクトリは次の 2 つのレイアウトに対応す
 
 kotoba-whisper の出力には句読点が付かない(文の区切りは空白になる)。VOICEVOX はそのまま読み上げられる。
 
+翻訳(TranslateGemma 4B Q4_K_M、日本語 1 文 → 英語。読み込み・準備の後):
+
+| 実行場所 | 時間 |
+| --- | --- |
+| CPU(16 スレッド) | 3〜6 秒 |
+| Vulkan(GTX 1650、`VK_ICD_FILENAMES` で NVIDIA を選択) | **0.65 秒** |
+| 参考: LFM2-350M-ENJP-MT(CPU) | 0.8 秒 |
+
+Kokoro: 3.65 秒の英語を CPU で約 1.2 秒(初回の読み込みは約 0.9 秒)。
+
+翻訳して話すときの遅延は、発話の終わりから `silence_ms` + 認識 + 翻訳 + Kokoro。GPU 版でおよそ 2.5〜4 秒。
+
 ## 4. TUI
 
 ### 4.1 画面
 
 ```
- vvchanger  ● 変換中  VOICEVOX ✓  whisper ✓  ボイス: 四国めたん / ノーマル
+ vvc  ● 変換中  VOICEVOX ✓  whisper ✓  翻訳→en ✓  ボイス: Bella (US, female)
 ╭ 入力デバイス ───────────────╮╭ ボイス ────────────────────╮╭ 設定 ───────────────────╮
 │   (既定のデバイス)          ││▶✓ 四国めたん / ノーマル    ││▶話速            1.00    │
 │▶✓ pipewire  PipeWire Sound… ││   四国めたん / あまあま    ││ 音高           +0.00    │
@@ -143,17 +230,24 @@ kotoba-whisper の出力には句読点が付かない(文の区切りは空白�
 ╭ レベル ────────────────────────────────────────────────────────────────────────────╮
 │マイク ████████░░░░░│░░░░░░░  -28dB 発話中    出力 ░░░░░░░░░░░░░░░░  -99dB          │
 ╰────────────────────────────────────────────────────────────────────────────────────╯
+╭ 字幕 (e) ● 既定の出力 待機 ───────────────────────────────────────────────────────╮
+│03:18:20 [en] Hi, thanks for joining the call. Can you hear me clearly?            │
+│         → こんにちは、お電話ありがとうございます。こちらは聞こえていますでしょうか？│
+│03:18:23 [ja] こんにちは。今日はよろしくお願いします。                              │
+╰────────────────────────────────────────────────────────────────────────────────────╯
 ╭ ログ ──────────────────────────────────────────────────────────────────────────────╮
-│23:51:25 認識   今日はいい天気ですね 散歩に行きましょう                              │
-│23:51:26 再生   今日はいい天気ですね 散歩に行きましょう  (四国めたん / ノーマル)     │
+│23:51:25 認識   明日の打ち合わせは午後三時からでよろしいですか                      │
+│23:51:27 翻訳   Would you be available to meet tomorrow from 3:00 PM?               │
+│23:51:28 再生   Would you be available to meet tomorrow from 3:00 PM?  (Bella (US, …│
 ╰────────────────────────────────────────────────────────────────────────────────────╯
 ╭ 文字入力 (i) ──────────────────────────────────────────────────────────────────────╮
 │i を押すと文字を入力して読み上げられます                                            │
 ╰────────────────────────────────────────────────────────────────────────────────────╯
- Space:開始/停止 Tab:移動 Enter:決定 ←→:調整 i:文字入力 x:再生中止 m:ミュート ?:ヘルプ q:終了
+ Space:開始/停止 Tab:移動 Enter:決定 ←→:調整 i:文字入力 t:翻訳 e:字幕 x:再生中止 m:ミュート ?:ヘルプ q:終了
 ```
 
-- ヘッダーのエンジン表示: `…` 読み込み中、`✓` 使用可能、`✗` 失敗(理由はログ欄)。
+- ヘッダーのエンジン表示: `…` 読み込み中、`✓` 使用可能、`✗` 失敗(理由はログ欄)。翻訳がオンのときは「翻訳→en」と英語ボイスを出す。
+- 字幕パネルは字幕を動かしている間(または字幕が 1 つでもある間)だけ出る。新しいものが下。タイトルに入力元と発話中かどうかを出す。
 - デバイスは ALSA で同じ名前のものが多いので、**デバイス ID を先頭に**、名前を灰色で後ろに出す。
 - 既定値から変えた設定値は黄色で表示する。
 
@@ -170,7 +264,9 @@ kotoba-whisper の出力には句読点が付かない(文の区切りは空白�
 | `i` / `/` | 文字入力モード(`Enter` で読み上げ、続けて入力できる。`Esc` で抜ける) |
 | `x` | 再生中止(再生待ちも捨てる) |
 | `m` | ミュート切り替え(認識はするが読み上げない) |
-| `r` | デバイス一覧を読み直す。whisper の読み込みに失敗していたら再試行する |
+| `t` | 翻訳して話すのオン / オフ |
+| `e` | 字幕の開始 / 停止 |
+| `r` | デバイス一覧を読み直す。whisper・翻訳モデルの読み込みに失敗していたら再試行する |
 | `s` | 設定を保存 |
 | `?` | ヘルプの表示(何かキーで閉じる) |
 | `q` / `Esc` / `Ctrl+C` | 終了(設定は自動保存) |
@@ -190,6 +286,8 @@ kotoba-whisper の出力には句読点が付かない(文の区切りは空白�
 | 最短発話 | `vad.min_speech_ms` | 100〜1000 ms | 50 | 250 ms |
 | 最長発話 | `vad.max_utterance_s` | 3〜30 s | 1 | 15 s |
 | 半二重 | `vad.half_duplex` | オン / オフ | — | オン |
+| 翻訳して話す | `translate.enabled` | オン / オフ | — | オフ |
+| 英語ボイス | `foreign_tts.speaker` | Kokoro の 11 声 | 1 | Bella (US, female) |
 
 ## 5. 設定ファイル
 
@@ -222,6 +320,25 @@ silence_ms = 600
 min_speech_ms = 250
 max_utterance_s = 15.0
 half_duplex = true
+
+[translate]
+enabled = false                     # 自分の声を翻訳して英語で読み上げる(t キー)
+target = "en"
+model = "translategemma-4b-it-q4_k_m"   # 名前、hf:<owner>/<repo>/<file>.gguf、または .gguf のパス
+# llama_cpp_dir = "/path/to/llama.cpp"  # 省略時は $VVCHANGER_LLAMA_CPP
+gpu_layers = 99                     # GPU 版の llama.cpp のとき GPU に載せる層の数
+threads = 0                         # 0 = 自動
+
+[foreign_tts]
+# sherpa_onnx_dir = "/path/to/sherpa-onnx"   # 省略時は $VVCHANGER_SHERPA_ONNX
+# kokoro_dir = "/path/to/kokoro-en-v0_19"   # 省略時は $VVCHANGER_KOKORO
+speaker = 1                         # Kokoro のボイス番号(1 = Bella)
+threads = 0
+
+[listen]
+enabled = false                     # 起動時に字幕を始める(e キー)
+source = ""                         # "" = 既定の出力 / "monitor:<シンク名>" / 入力ノード名
+whisper_model = "small"             # 多言語モデル(既定: CPU 版は small、GPU 版は large-v3-turbo-q5_0)
 ```
 
 デバイスは cpal のデバイス ID(`alsa:pipewire` など)で保存する。`pipewire` のようにホスト名を省いた ID や、表示名でも見つけられる。
@@ -242,16 +359,31 @@ half_duplex = true
 **kotoba-whisper** は Kotoba Technologies が large-v3 を元に日本語で学習した蒸留モデル。デコーダを小さくしてあり、large-v3 に近い日本語精度で速い。v2.1 / v2.2 も公開されているが、モデルの重みは v2.0 と同じで(保存形式が違うだけ)、Python の Transformers 上で句読点付与や話者分離を足したものなので、whisper.cpp で使える最新版は v2.0 になる。
 | `medium` | 1.5GB | |
 
-### 5.2 環境変数
+### 5.2 翻訳モデル
+
+名前で書くと、初回に Hugging Face から `~/.cache/vvchanger/models/<名前>.gguf` へダウンロードする。
+
+| 名前 | 取得元 | サイズ | 目安 |
+| --- | --- | --- | --- |
+| `translategemma-4b-it-q4_k_m`(既定) | `mradermacher/translategemma-4b-it-GGUF` | 2.5GB | Google の翻訳専用モデル(Gemma 3 ベース、55 言語、任意の方向)。GPU 向け |
+| `translategemma-4b-it-<量子化>` | 同上 | | `q8_0`、`q5_k_m` など |
+| `lfm2-350m-enjp-mt-q5_k_m` | `LiquidAI/LFM2-350M-ENJP-MT-GGUF` | 260MB | 日本語⇔英語専用。CPU でも速い。短い挨拶などは不安定 |
+| `hf:<owner>/<repo>/<file>.gguf` | 指定どおり | | 任意の GGUF。上の表に無いモデルは「それ以外」のプロンプトになる |
+
+### 5.3 環境変数
 
 | 変数 | 内容 |
 | --- | --- |
 | `VVCHANGER_VOICEVOX_CORE` | VOICEVOX CORE のディレクトリ(設定ファイルが優先) |
 | `VVCHANGER_OPEN_JTALK_DICT` | Open JTalk 辞書のディレクトリ(設定ファイルが優先) |
+| `VVCHANGER_LLAMA_CPP` | llama.cpp のディレクトリ(`lib/libllama.so`)。設定ファイルが優先 |
+| `VVCHANGER_SHERPA_ONNX` | sherpa-onnx のディレクトリ(`lib/libsherpa-onnx-c-api.so`)。設定ファイルが優先 |
+| `VVCHANGER_KOKORO` | Kokoro のモデルのディレクトリ。設定ファイルが優先 |
+| `VVCHANGER_LLAMA_INCLUDE` / `VVCHANGER_SHERPA_INCLUDE` | ビルド時: `llama.h` / `sherpa-onnx/c-api/c-api.h` のあるディレクトリ(構造体の生成に使う) |
 | `VVCHANGER_DUMP_DIR` | 指定すると、whisper に渡した発話を WAV で保存する(デバッグ用) |
 | `GGML_*` | ビルド時に whisper.cpp の CMake 設定として渡される |
 
-### 5.3 ログ
+### 5.4 ログ
 
 TUI の表示中は、標準エラー出力をログファイル `$XDG_STATE_HOME/vvchanger/vvchanger.log`(通常 `~/.local/state/vvchanger/vvchanger.log`)へ切り替える。VOICEVOX CORE や ALSA のメッセージで画面が崩れないようにするため。TUI のログ欄の内容も同じファイルに書く。whisper.cpp のログは捨てる。
 
@@ -269,7 +401,11 @@ vvc [OPTIONS]
   --style <ID>                VOICEVOX のスタイル ID
   --start                     起動と同時に変換を始める
   --say <TEXT> [--wav <PATH>] TUI を出さずに合成だけ行う(動作確認用)
+  --say-en <TEXT> [--wav <PATH>]  英語のボイス(Kokoro)で合成だけ行う(動作確認用)
   --transcribe <WAV>          TUI を出さずに WAV ファイルを文字に起こす(動作確認用)
+  --translate <TEXT> [--from <LANG>] [--to <LANG>]
+                              TUI を出さずに翻訳だけ行う(既定: language → translate.target)
+  --translate-model <NAME|PATH>  翻訳モデル
   --config <PATH>             設定ファイルのパス
 ```
 
@@ -287,14 +423,15 @@ vvc [OPTIONS]
 
 | 出力 | 内容 |
 | --- | --- |
-| `packages.<system>.vvchanger` | `vvc` 本体(whisper.cpp 組み込み、VOICEVOX CORE は含まない) |
-| `packages.<system>.vvchanger-full`(= `default`) | VOICEVOX CORE と Open JTalk 辞書の場所を設定したラッパー付き |
-| `packages.<system>.vvchanger-cuda` | whisper を NVIDIA GPU(CUDA)で動かす版。VOICEVOX CORE 付き |
-| `packages.<system>.vvchanger-vulkan` | whisper を Vulkan で動かす版(NVIDIA / AMD / Intel)。VOICEVOX CORE 付き |
+| `packages.<system>.vvchanger` | `vvc` 本体(whisper.cpp 組み込み。VOICEVOX CORE・llama.cpp・sherpa-onnx は含まない) |
+| `packages.<system>.vvchanger-full`(= `default`) | VOICEVOX CORE、Open JTalk 辞書、llama.cpp(CPU)、sherpa-onnx、Kokoro の場所を設定したラッパー付き |
+| `packages.<system>.vvchanger-cuda` | whisper と llama.cpp(`llama-cpp-cuda`)を NVIDIA GPU(CUDA)で動かす版 |
+| `packages.<system>.vvchanger-vulkan` | whisper と llama.cpp(`llama-cpp-vulkan`)を Vulkan で動かす版(NVIDIA / AMD / Intel) |
+| `packages.<system>.kokoro-en` | Kokoro-82M v0.19(英語)の sherpa-onnx 用モデル |
 | `packages.<system>.vvchanger-cuda-unwrapped` / `vvchanger-vulkan-unwrapped` | 上の 2 つの VOICEVOX CORE 無し版 |
 | `packages.<system>.open-jtalk-dict` | Open JTalk 辞書 1.11 |
 | `apps.<system>.default` / `cuda` / `vulkan` | `nix run .`、`nix run .#cuda`、`nix run .#vulkan` で起動 |
-| `devShells.<system>.default` | Rust ツールチェーン、`pkg-config`、`alsa-lib`、`cmake`、libclang。VOICEVOX CORE と ggml の環境変数も設定済み |
+| `devShells.<system>.default` | Rust ツールチェーン、`pkg-config`、`alsa-lib`、`pipewire`、`cmake`、libclang。VOICEVOX CORE・llama.cpp・sherpa-onnx・Kokoro・ggml の環境変数も設定済み |
 | `nixosModules.default` | `vvc` のインストール |
 | `overlays.default` | `pkgs.vvchanger`、`pkgs.vvchanger-full` を追加 |
 
@@ -391,8 +528,9 @@ nix run .#vulkan                            # whisper を GPU(Vulkan)で動か�
 
 ## 9. テスト
 
-- `cargo test`: VAD、リサンプリング、WAV、設定ファイル、whisper の結果の整形、VOICEVOX のクエリ書き換えとメタデータ解析、VOICEVOX CORE のディレクトリ解決など。Nix のビルドでも実行される。
-- `vvc --say` / `vvc --transcribe` で合成と認識を個別に確認できる。
+- `cargo test`: VAD、リサンプリング、WAV、設定ファイル、whisper の結果の整形、VOICEVOX のクエリ書き換えとメタデータ解析、VOICEVOX CORE のディレクトリ解決、翻訳のプロンプトとモデルの URL、字幕の翻訳判定など。Nix のビルドでも実行される。
+- `vvc --say` / `vvc --say-en` / `vvc --transcribe` / `vvc --translate` で合成・認識・翻訳を個別に確認できる。
+- 字幕の結合テスト(手動): null sink(`pactl load-module module-null-sink sink_name=vvc_test_out`)を作り、`listen.source = "monitor:vvc_test_out"` で字幕を始め、`paplay -d vvc_test_out en.wav` で英語の音声を流す。
 - 結合テスト(手動): PipeWire の null sink を作り、その monitor を vvc の入力につなぎ、合成音声を `paplay` で流す。`VVCHANGER_DUMP_DIR` で whisper に渡した音声を確認できる。
 
 ## 10. 今後の拡張候補
@@ -403,3 +541,6 @@ nix run .#vulkan                            # whisper を GPU(Vulkan)で動か�
 - 出力を物理デバイスと仮想マイクの両方へ同時に流す(モニター出力)
 - PipeWire ネイティブ(`pipewire-rs`)での入出力とノード名指定
 - GPU 版 ONNX Runtime での VOICEVOX 合成
+- 英語以外の読み上げ(Kokoro の多言語版や Piper の各言語のボイス。sherpa-onnx の同じ API で動く)
+- 字幕の翻訳の読み上げ(イヤホンへ)
+- 文の途中で言語が変わる発話への対応(今は発話ごとに 1 つの言語として判定する)
