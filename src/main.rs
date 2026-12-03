@@ -202,12 +202,7 @@ fn say_en(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<
     let started = std::time::Instant::now();
     let k = foreign_tts::kokoro(config)?;
     eprintln!("{}: ready in {:.2?}", k.label(), started.elapsed());
-    let voice = foreign_tts::KOKORO_EN_VOICES
-        .get(config.foreign_tts.speaker as usize)
-        .map_or_else(
-            || format!("speaker {}", config.foreign_tts.speaker),
-            |v| foreign_tts::voice_label(v),
-        );
+    let voice = foreign_tts::speaker_label(config);
     let started = std::time::Instant::now();
     let samples = foreign_tts::synthesize(config, text, RATE)?;
     eprintln!(

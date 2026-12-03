@@ -100,6 +100,14 @@ pub fn voice_label(name: &str) -> String {
     format!("{given} ({accent}, {gender})")
 }
 
+/// Display label of the configured speaker.
+pub fn speaker_label(cfg: &Config) -> String {
+    let id = cfg.foreign_tts.speaker;
+    KOKORO_EN_VOICES
+        .get(id as usize)
+        .map_or_else(|| format!("Kokoro speaker {id}"), |v| voice_label(v))
+}
+
 /// The files of a Kokoro model directory as distributed by sherpa-onnx.
 struct KokoroFiles {
     model: PathBuf,

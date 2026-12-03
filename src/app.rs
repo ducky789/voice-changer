@@ -10,8 +10,8 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::audio::{self, DeviceEntry, Event, Level, Meters, Session};
 use crate::config::Config;
-use crate::dsp;
 use crate::engines::Style;
+use crate::{dsp, foreign_tts};
 
 const MAX_LOG: usize = 500;
 
@@ -153,15 +153,37 @@ pub const PARAMS: &[ParamSpec] = &[
         default: 1.0,
         get: |c| if c.vad.half_duplex { 1.0 } else { 0.0 },
         set: |c, v| c.vad.half_duplex = v >= 0.5,
+        fmt: on_off,
+    },
+    ParamSpec {
+        label: "翻訳して話す",
+        min: 0.0,
+        max: 1.0,
+        step: 1.0,
+        default: 0.0,
+        get: |c| if c.translate.enabled { 1.0 } else { 0.0 },
+        set: |c, v| c.translate.enabled = v >= 0.5,
+        fmt: on_off,
+    },
+    ParamSpec {
+        label: "英語ボイス",
+        min: 0.0,
+        max: (foreign_tts::KOKORO_EN_VOICES.len() - 1) as f64,
+        step: 1.0,
+        default: 1.0,
+        get: |c| c.foreign_tts.speaker as f64,
+        set: |c, v| c.foreign_tts.speaker = v as u32,
         fmt: |v| {
-            if v >= 0.5 {
-                "オン".into()
-            } else {
-                "オフ".into()
-            }
+            foreign_tts::KOKORO_EN_VOICES
+                .get(v as usize)
+                .map_or_else(|| format!("{v:.0}"), |n| foreign_tts::voice_label(n))
         },
     },
 ];
+
+fn on_off(v: f64) -> String {
+    if v >= 0.5 { "オン" } else { "オフ" }.into()
+}
 
 pub struct LogLine {
     pub time: String,
@@ -190,6 +212,10 @@ pub struct App {
     /// `None` while loading.
     pub voicevox_ok: Option<bool>,
     pub whisper_ok: Option<bool>,
+    /// Translator + foreign voice; loaded the first time translation is
+    /// turned on.
+    pub translate_ok: Option<bool>,
+    translate_loading: bool,
     pub in_db: f32,
     pub out_db: f32,
     events_tx: Sender<Event>,
@@ -217,6 +243,8 @@ impl App {
             quit: false,
             voicevox_ok: None,
             whisper_ok: None,
+            translate_ok: None,
+            translate_loading: false,
             in_db: -120.0,
             out_db: -120.0,
             events_tx,
@@ -287,12 +315,17 @@ impl App {
                     self.log(level, tag, text)
                 }
                 Event::Recognized(text) => self.log(Level::Info, "認識", text),
-                Event::Spoken(text) => {
-                    let voice = self.style_label();
+                Event::Translated(text) => self.log(Level::Info, "翻訳", text),
+                Event::Spoken { text, voice } => {
+                    let voice = voice.unwrap_or_else(|| self.style_label());
                     self.log(Level::Info, "再生", format!("{text}  ({voice})"));
                 }
                 Event::VoicevoxReady(ok) => self.voicevox_ok = Some(ok),
                 Event::WhisperReady(ok) => self.whisper_ok = Some(ok),
+                Event::TranslatorReady(ok) => {
+                    self.translate_ok = Some(ok);
+                    self.translate_loading = false;
+                }
                 Event::Styles(styles) => {
                     let id = self.config().style_id;
                     self.cursor[2] = styles.iter().position(|s| s.id == id).unwrap_or(0);
@@ -308,6 +341,13 @@ impl App {
                     self.stop();
                 }
             }
+        }
+        // Load the translator the first time translation is turned on
+        // (with the t key or the settings panel).
+        if self.config().translate.enabled && self.translate_ok.is_none() && !self.translate_loading
+        {
+            self.translate_loading = true;
+            audio::spawn_translate_init(self.cfg.clone(), self.events_tx.clone());
         }
         let (inp, out) = self.meters.take_peaks();
         self.in_db = decay(self.in_db, dsp::peak_db(inp));
@@ -525,6 +565,23 @@ impl App {
                     self.whisper_ok = None;
                     audio::spawn_whisper_init(self.cfg.clone(), self.events_tx.clone());
                 }
+                if self.translate_ok == Some(false) {
+                    // Loaded again by `tick` while translation is on.
+                    self.translate_ok = None;
+                }
+            }
+            KeyCode::Char('t') => {
+                let (on, target) = {
+                    let mut c = self.config();
+                    c.translate.enabled = !c.translate.enabled;
+                    (c.translate.enabled, c.translate.target.clone())
+                };
+                let msg = if on {
+                    format!("翻訳オン: 話した内容を {target} に翻訳して読み上げます")
+                } else {
+                    "翻訳オフ".into()
+                };
+                self.log(Level::Info, "状態", msg);
             }
             KeyCode::Char('s') => self.save(),
             KeyCode::Char('?') => self.show_help = true,

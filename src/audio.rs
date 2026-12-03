@@ -1,5 +1,6 @@
 //! Audio device handling and the conversion session
-//! (mic -> VAD -> whisper -> VOICEVOX -> output device).
+//! (mic -> VAD -> whisper -> VOICEVOX -> output device, or with translation
+//! on: whisper -> LLM translation -> Kokoro -> output device).
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -15,7 +16,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
 use crate::config::Config;
 use crate::dsp::{self, Vad};
-use crate::engines;
+use crate::{engines, foreign_tts, translate};
 
 /// How long the mic stays deaf after playback ends in half-duplex mode.
 const HALF_DUPLEX_TAIL: Duration = Duration::from_millis(300);
@@ -32,9 +33,16 @@ pub enum Level {
 pub enum Event {
     Log(Level, String),
     Recognized(String),
-    Spoken(String),
+    /// The user's speech translated into the target language.
+    Translated(String),
+    /// Text that started playing; `voice` names a non-VOICEVOX voice.
+    Spoken {
+        text: String,
+        voice: Option<String>,
+    },
     VoicevoxReady(bool),
     WhisperReady(bool),
+    TranslatorReady(bool),
     Styles(Vec<crate::engines::Style>),
     StreamError(String),
 }
@@ -500,10 +508,15 @@ fn spawn_tts(
             }
             let snapshot = cfg.lock().unwrap().clone();
             meters.pending.fetch_add(1, Ordering::Relaxed);
-            let result = engines::synthesize(&snapshot, &job.text, snapshot.style_id, rate);
+            let result = synthesize_job(&snapshot, &job.text, rate, &events);
             meters.pending.fetch_sub(1, Ordering::Relaxed);
-            let samples = match result {
-                Ok(s) => s,
+            let Speech {
+                text,
+                samples,
+                voice,
+            } = match result {
+                Ok(Some(r)) => r,
+                Ok(None) => continue,
                 Err(e) => {
                     let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));
                     continue;
@@ -512,7 +525,7 @@ fn spawn_tts(
             if stale() {
                 continue;
             }
-            let _ = events.send(Event::Spoken(job.text.clone()));
+            let _ = events.send(Event::Spoken { text, voice });
             let mut rest = &samples[..];
             while !rest.is_empty() {
                 if stop.load(Ordering::Relaxed) || stale() {
@@ -525,6 +538,77 @@ fn spawn_tts(
                 }
             }
         }
+    });
+}
+
+/// Audio ready to play.
+struct Speech {
+    /// The text that is spoken (the translation when translating).
+    text: String,
+    samples: Vec<f32>,
+    /// Name of a non-VOICEVOX voice.
+    voice: Option<String>,
+}
+
+/// Synthesizes one utterance: with VOICEVOX, or, when translation is on,
+/// translated and spoken with the foreign-language voice. `None` when the
+/// translation came out empty.
+fn synthesize_job(
+    cfg: &Config,
+    text: &str,
+    rate: u32,
+    events: &Sender<Event>,
+) -> Result<Option<Speech>> {
+    let tc = &cfg.translate;
+    if !tc.enabled || tc.target == cfg.language {
+        let samples = engines::synthesize(cfg, text, cfg.style_id, rate)?;
+        return Ok(Some(Speech {
+            text: text.to_string(),
+            samples,
+            voice: None,
+        }));
+    }
+    if tc.target != "en" {
+        bail!(
+            "translate.target = {}: only English (en) can be spoken for now",
+            tc.target
+        );
+    }
+    let log = |msg: String| {
+        let _ = events.send(Event::Log(Level::Info, msg));
+    };
+    let translated =
+        translate::translator(cfg, &log)?.translate(text, &cfg.language, &tc.target)?;
+    if translated.is_empty() {
+        return Ok(None);
+    }
+    let _ = events.send(Event::Translated(translated.clone()));
+    let samples = foreign_tts::synthesize(cfg, &translated, rate)?;
+    Ok(Some(Speech {
+        text: translated,
+        samples,
+        voice: Some(foreign_tts::speaker_label(cfg)),
+    }))
+}
+
+/// Loads the translation model and the foreign-language voice in the
+/// background.
+pub fn spawn_translate_init(cfg: Arc<Mutex<Config>>, events: Sender<Event>) {
+    thread::spawn(move || {
+        let snapshot = cfg.lock().unwrap().clone();
+        let log = |msg: String| {
+            let _ = events.send(Event::Log(Level::Info, msg));
+        };
+        let result = translate::translator(&snapshot, &log).and_then(|t| {
+            log(format!("翻訳: {}", t.label()));
+            let k = foreign_tts::kokoro(&snapshot)?;
+            log(format!("外国語の音声合成: {}", k.label()));
+            Ok(())
+        });
+        if let Err(e) = &result {
+            let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));
+        }
+        let _ = events.send(Event::TranslatorReady(result.is_ok()));
     });
 }
 

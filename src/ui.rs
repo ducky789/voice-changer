@@ -64,7 +64,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     let keys = if app.editing {
         " Enter:読み上げ  Esc:入力終了"
     } else {
-        " Space:開始/停止 Tab:移動 Enter:決定 ←→:調整 i:文字入力 x:再生中止 m:ミュート ?:ヘルプ q:終了"
+        " Space:開始/停止 Tab:移動 Enter:決定 ←→:調整 i:文字入力 t:翻訳 x:再生中止 m:ミュート ?:ヘルプ q:終了"
     };
     f.render_widget(Paragraph::new(keys).dark_gray(), help);
 
@@ -85,17 +85,22 @@ fn block(title: &str, focused: bool) -> Block<'_> {
     }
 }
 
+/// Engine status: `✓` ready, `✗` failed, `…` loading.
+fn engine_owned(name: String, ok: Option<bool>) -> Span<'static> {
+    match ok {
+        Some(true) => Span::styled(format!(" {name} ✓ "), Style::new().green()),
+        Some(false) => Span::styled(format!(" {name} ✗ "), Style::new().red().bold()),
+        None => Span::styled(format!(" {name} … "), Style::new().dark_gray()),
+    }
+}
+
 fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     let state = if app.running() {
         Span::styled(" ● 変換中 ", Style::new().black().on_green().bold())
     } else {
         Span::styled(" ■ 停止中 ", Style::new().black().on_gray().bold())
     };
-    let engine = |name: &'static str, ok: Option<bool>| match ok {
-        Some(true) => Span::styled(format!(" {name} ✓ "), Style::new().green()),
-        Some(false) => Span::styled(format!(" {name} ✗ "), Style::new().red().bold()),
-        None => Span::styled(format!(" {name} … "), Style::new().dark_gray()),
-    };
+    let engine = |name: &'static str, ok: Option<bool>| engine_owned(name.into(), ok);
     let pending = app
         .meters
         .pending
@@ -105,8 +110,21 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         state,
         engine("VOICEVOX", app.voicevox_ok),
         engine("whisper", app.whisper_ok),
-        Span::raw(format!(" ボイス: {} ", app.style_label())),
     ];
+    let (translating, target, foreign_voice) = {
+        let c = app.config();
+        (
+            c.translate.enabled,
+            c.translate.target.clone(),
+            crate::foreign_tts::speaker_label(&c),
+        )
+    };
+    if translating {
+        spans.push(engine_owned(format!("翻訳→{target}"), app.translate_ok));
+        spans.push(Span::raw(format!(" ボイス: {foreign_voice} ")));
+    } else {
+        spans.push(Span::raw(format!(" ボイス: {} ", app.style_label())));
+    }
     if app.muted.load(std::sync::atomic::Ordering::Relaxed) {
         spans.push(Span::styled(" ミュート ", Style::new().black().on_yellow()));
     }
@@ -344,7 +362,8 @@ fn draw_help(f: &mut Frame) {
         Line::from("i / /        文字入力モード (Enter で読み上げ)"),
         Line::from("x            再生中止 (キューも空にする)"),
         Line::from("m            ミュート (認識のみ)"),
-        Line::from("r            デバイス一覧を読み直す (失敗した whisper の読み込みも再試行)"),
+        Line::from("t            翻訳して話す (英語の声で読み上げ) のオン / オフ"),
+        Line::from("r            デバイス一覧を読み直す (失敗した読み込みも再試行)"),
         Line::from("s            設定を保存"),
         Line::from("q / Ctrl+C   終了 (設定は自動保存)"),
         Line::from(""),
