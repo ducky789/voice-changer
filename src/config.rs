@@ -49,6 +49,14 @@ impl Default for VadConfig {
     }
 }
 
+/// Default whisper model: the Japanese-tuned kotoba-whisper on GPU builds;
+/// on the CPU it takes ~12 s per utterance, so use the lighter `small`.
+pub const DEFAULT_WHISPER_MODEL: &str = if cfg!(any(feature = "cuda", feature = "vulkan")) {
+    "kotoba-whisper-v2.0-q5_0"
+} else {
+    "small"
+};
+
 pub const ENV_CORE_DIR: &str = "VVCHANGER_VOICEVOX_CORE";
 pub const ENV_DICT_DIR: &str = "VVCHANGER_OPEN_JTALK_DICT";
 
@@ -96,7 +104,7 @@ impl Default for Config {
             voicevox_core_dir: None,
             open_jtalk_dict: None,
             voicevox_cpu_threads: 0,
-            whisper_model: "kotoba-whisper-v2.0-q5_0".into(),
+            whisper_model: DEFAULT_WHISPER_MODEL.into(),
             whisper_threads: 0,
             whisper_use_gpu: true,
             whisper_gpu_device: 0,
@@ -229,12 +237,15 @@ mod tests {
         assert_eq!(c.style_id, 8);
         assert_eq!(c.vad.silence_ms, 900);
         assert_eq!(c.vad.threshold_db, -40.0);
-        assert_eq!(c.whisper_model, "kotoba-whisper-v2.0-q5_0");
+        assert_eq!(c.whisper_model, DEFAULT_WHISPER_MODEL);
     }
 
     #[test]
     fn whisper_model_location() {
-        let mut c = Config::default();
+        let mut c = Config {
+            whisper_model: "kotoba-whisper-v2.0-q5_0".into(),
+            ..Default::default()
+        };
         let (path, url) = c.whisper_model_location();
         assert!(path.ends_with("vvchanger/models/ggml-kotoba-whisper-v2.0-q5_0.bin"));
         assert_eq!(
@@ -262,6 +273,15 @@ mod tests {
             c.whisper_model_location(),
             (PathBuf::from("/models/custom.bin"), None)
         );
+    }
+
+    #[test]
+    fn default_model_depends_on_build() {
+        let gpu = cfg!(any(feature = "cuda", feature = "vulkan"));
+        assert_eq!(DEFAULT_WHISPER_MODEL == "small", !gpu);
+        let (path, url) = Config::default().whisper_model_location();
+        assert!(path.ends_with(format!("ggml-{DEFAULT_WHISPER_MODEL}.bin")));
+        assert!(url.is_some());
     }
 
     #[test]

@@ -122,7 +122,7 @@ VOICEVOX CORE のディレクトリは次の 2 つのレイアウトに対応す
 | whisper tiny で 3.5 秒の音声を認識 | 0.3〜0.4 秒(SIMD 有効時) |
 | VOICEVOX で 3.5 秒の音声を合成 | 1.5 秒前後(初回はモデル読み込みを含む) |
 
-既定の `kotoba-whisper-v2.0-q5_0` は日本語の精度が高いが small より重く、**CPU では遅い**(3.5 秒の音声に約 12 秒)。CPU で使う場合は `whisper_model = "small"` にする。
+既定のモデルはビルドで変わる。GPU 版(CUDA / Vulkan)は日本語の精度が高い `kotoba-whisper-v2.0-q5_0`、CPU 版は `small`(kotoba-whisper は CPU では 3.5 秒の音声に約 12 秒かかるため)。設定ファイルで `whisper_model` を書けばどちらでも上書きできる。
 
 kotoba-whisper の出力には句読点が付かない(文の区切りは空白になる)。VOICEVOX はそのまま読み上げられる。
 
@@ -201,7 +201,7 @@ output_device = "alsa:pipewire"
 # voicevox_core_dir = "/path/to/voicevox_core"            # 省略時は $VVCHANGER_VOICEVOX_CORE
 # open_jtalk_dict = "/path/to/open_jtalk_dic_utf_8-1.11"   # 省略時は $VVCHANGER_OPEN_JTALK_DICT
 voicevox_cpu_threads = 0            # 0 = ライブラリの既定
-whisper_model = "kotoba-whisper-v2.0-q5_0"   # モデル名、または .bin ファイルのパス
+whisper_model = "small"             # モデル名、または .bin ファイルのパス(既定: CPU 版は small、GPU 版は kotoba-whisper-v2.0-q5_0)
 whisper_threads = 0                 # 0 = 自動
 whisper_use_gpu = true              # GPU 版のとき GPU を使う
 whisper_gpu_device = 0              # GPU が複数あるときの番号
@@ -232,10 +232,10 @@ half_duplex = true
 | --- | --- | --- |
 | `tiny` | 75MB | 速いが日本語の誤認識が多い。動作確認向け |
 | `base` | 142MB | |
-| `small` | 466MB | CPU でも実用的な速さ。CPU で使うならこれ |
+| `small`(CPU 版の既定) | 466MB | CPU でも実用的な速さ |
 | `small-q5_1` | 190MB | small の量子化版。GPU で速い |
 | `large-v3-turbo-q5_0` | 547MB | 多言語で精度が高い。GPU 向け(CPU では非常に遅い) |
-| `kotoba-whisper-v2.0-q5_0`(既定) | 538MB | 日本語向け(下記)。GPU 向け |
+| `kotoba-whisper-v2.0-q5_0`(GPU 版の既定) | 538MB | 日本語向け(下記)。GPU 向け |
 | `kotoba-whisper-v2.0` | 1.5GB | 上の量子化前の版 |
 | `kotoba-whisper-bilingual-v1.0(-q5_0)` | 1.5GB / 538MB | 日本語と英語の両方向け |
 
@@ -313,7 +313,7 @@ vvc [OPTIONS]
   - 複数見えているときは設定 `whisper_gpu_device` で番号を選ぶ。
 - 実測(3.5 秒の音声の認識時間。GTX 1650 / Ryzen 内蔵 GPU / CPU 16 スレッド。ウォームアップ後):
 
-| 実行場所 | small(F16) | small-q5_1 | large-v3-turbo-q5_0 | kotoba-whisper-v2.0-q5_0(既定) |
+| 実行場所 | small(F16、CPU 版の既定) | small-q5_1 | large-v3-turbo-q5_0 | kotoba-whisper-v2.0-q5_0(GPU 版の既定) |
 | --- | --- | --- | --- | --- |
 | CPU | 2.1 秒 | — | 24.8 秒 | 11.6 秒 |
 | Vulkan(AMD 内蔵 GPU) | 0.96 秒 | — | 3.6 秒 | 2.9 秒 |
@@ -345,7 +345,7 @@ NixOS では `services.vvchanger.cudaArchitectures` で指定する(8.4)。
 ### 8.3 すぐ試す
 
 ```sh
-nix run .                                   # TUI を起動(初回は whisper のモデルを約 550MB ダウンロード。CPU 版では small を推奨)
+nix run .                                   # TUI を起動(CPU 版。初回は whisper の small モデルを約 470MB ダウンロード)
 nix run . -- --say "こんにちは" --wav test.wav
 nix run . -- --transcribe test.wav
 nix run .#vulkan                            # whisper を GPU(Vulkan)で動かす
