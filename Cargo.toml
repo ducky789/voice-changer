@@ -1,0 +1,22 @@
+[package]
+name = "vvchanger"
+version = "0.1.0"
+edition = "2024"
+description = "TUI voice changer: speech recognition (whisper.cpp) to VOICEVOX re-synthesis"
+license = "MIT"
+
+[dependencies]
+anyhow = "1.0.105"
+chrono = { version = "0.4.45", default-features = false, features = ["clock"] }
+clap = { version = "4.6.10", features = ["derive"] }
+cpal = "0.18.2"
+dirs = "7.0.0"
+hound = "3.5.1"
+libc = "0.2.191"
+libloading = "0.9.1"
+ratatui = "0.30.2"
+ringbuf = "0.6.0"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+toml = "1.2.3"
+ureq = { version = "3.5.2", features = ["json"] }

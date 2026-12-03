@@ -1,0 +1,236 @@
+mod app;
+mod audio;
+mod config;
+mod dsp;
+mod engines;
+mod ui;
+mod vvcore;
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use anyhow::Result;
+use clap::Parser;
+use ratatui::crossterm::event::{self, Event, KeyEventKind};
+
+use crate::app::App;
+use crate::config::Config;
+
+/// TUI voice changer: speech recognition (whisper.cpp) -> VOICEVOX re-synthesis.
+#[derive(Parser, Debug)]
+#[command(version, about)]
+struct Cli {
+    /// Print input and output devices and exit.
+    #[arg(long)]
+    list_devices: bool,
+    /// Input device name (overrides the config file).
+    #[arg(long)]
+    input: Option<String>,
+    /// Output device name (overrides the config file).
+    #[arg(long)]
+    output: Option<String>,
+    /// VOICEVOX engine URL.
+    #[arg(long)]
+    voicevox_url: Option<String>,
+    /// whisper-server URL.
+    #[arg(long)]
+    whisper_url: Option<String>,
+    /// VOICEVOX style id.
+    #[arg(long)]
+    style: Option<u32>,
+    /// Start converting immediately.
+    #[arg(long)]
+    start: bool,
+    /// VOICEVOX backend: auto, embedded or http.
+    #[arg(long, value_enum)]
+    backend: Option<config::Backend>,
+    /// VOICEVOX CORE directory for the embedded backend.
+    #[arg(long)]
+    voicevox_core: Option<PathBuf>,
+    /// Open JTalk dictionary directory for the embedded backend.
+    #[arg(long)]
+    open_jtalk_dict: Option<PathBuf>,
+    /// Synthesize TEXT with the configured voice and exit (no TUI).
+    #[arg(long, value_name = "TEXT")]
+    say: Option<String>,
+    /// With --say: write a WAV file instead of playing nothing.
+    #[arg(long, value_name = "PATH", requires = "say")]
+    wav: Option<PathBuf>,
+    /// Config file path.
+    #[arg(long)]
+    config: Option<PathBuf>,
+}
+
+fn main() -> Result<()> {
+    let cli = Cli::parse();
+
+    if cli.list_devices {
+        println!("Input devices (id, name):");
+        for d in audio::input_devices() {
+            println!("  {:<40} {}", d.id, d.label);
+        }
+        println!("Output devices (id, name):");
+        for d in audio::output_devices() {
+            println!("  {:<40} {}", d.id, d.label);
+        }
+        return Ok(());
+    }
+
+    let config_path = cli.config.clone().unwrap_or_else(Config::default_path);
+    let mut config = Config::load(&config_path)?;
+    if cli.input.is_some() {
+        config.input_device = cli.input;
+    }
+    if cli.output.is_some() {
+        config.output_device = cli.output;
+    }
+    if let Some(url) = cli.voicevox_url {
+        config.voicevox_url = url;
+    }
+    if let Some(url) = cli.whisper_url {
+        config.whisper_url = url;
+    }
+    if let Some(id) = cli.style {
+        config.style_id = id;
+    }
+    if let Some(b) = cli.backend {
+        config.voicevox_backend = b;
+    }
+    if cli.voicevox_core.is_some() {
+        config.voicevox_core_dir = cli.voicevox_core;
+    }
+    if cli.open_jtalk_dict.is_some() {
+        config.open_jtalk_dict = cli.open_jtalk_dict;
+    }
+
+    if let Some(text) = cli.say {
+        return say(&config, &text, cli.wav.as_deref());
+    }
+
+    silence_alsa_errors();
+    // Libraries (VOICEVOX CORE, ALSA) print to stderr, which would corrupt
+    // the TUI: send it to a log file while the TUI is up.
+    let log_path = log_path();
+    let saved_stderr = redirect_stderr(&log_path);
+
+    let mut app = App::new(config, config_path);
+    if cli.start {
+        app.start();
+    }
+
+    let mut terminal = ratatui::init();
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        ratatui::restore();
+        if let Some(fd) = saved_stderr {
+            restore_stderr(fd);
+        }
+        default_hook(info);
+    }));
+    let result = run(&mut terminal, &mut app);
+    ratatui::restore();
+    if let Some(fd) = saved_stderr {
+        restore_stderr(fd);
+    }
+
+    app.stop();
+    if let Err(e) = app.config().save(&app.config_path) {
+        eprintln!("failed to save config: {e:#}");
+    }
+    result
+}
+
+/// Non-interactive synthesis for testing a backend.
+fn say(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<()> {
+    const RATE: u32 = 24000;
+    let started = std::time::Instant::now();
+    let styles = engines::styles(config)?;
+    let label = styles
+        .iter()
+        .find(|s| s.id == config.style_id)
+        .map(|s| s.label())
+        .unwrap_or_else(|| format!("style {}", config.style_id));
+    eprintln!(
+        "{}: {} voices, init {:.2?}",
+        engines::backend_label(config),
+        styles.len(),
+        started.elapsed()
+    );
+    let started = std::time::Instant::now();
+    let samples = engines::synthesize(config, text, config.style_id, RATE)?;
+    eprintln!(
+        "{label}: {:.2}s of audio in {:.2?}",
+        samples.len() as f32 / RATE as f32,
+        started.elapsed()
+    );
+    if let Some(path) = wav {
+        std::fs::write(path, dsp::encode_wav_i16(&samples, RATE)?)?;
+        eprintln!("wrote {}", path.display());
+    }
+    Ok(())
+}
+
+fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
+    while !app.quit {
+        app.tick();
+        terminal.draw(|f| ui::draw(f, app))?;
+        if event::poll(Duration::from_millis(33))?
+            && let Event::Key(key) = event::read()?
+            && key.kind == KeyEventKind::Press
+        {
+            app.on_key(key);
+        }
+    }
+    Ok(())
+}
+
+fn log_path() -> PathBuf {
+    dirs::state_dir()
+        .or_else(dirs::cache_dir)
+        .unwrap_or_else(std::env::temp_dir)
+        .join("vvchanger")
+        .join("vvchanger.log")
+}
+
+/// Points fd 2 at `path` and returns a duplicate of the original stderr.
+fn redirect_stderr(path: &std::path::Path) -> Option<i32> {
+    use std::os::fd::AsRawFd;
+    std::fs::create_dir_all(path.parent()?).ok()?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .ok()?;
+    // SAFETY: plain fd operations on valid descriptors.
+    unsafe {
+        let saved = libc::dup(2);
+        if saved < 0 {
+            return None;
+        }
+        if libc::dup2(file.as_raw_fd(), 2) < 0 {
+            libc::close(saved);
+            return None;
+        }
+        Some(saved)
+    }
+}
+
+fn restore_stderr(saved: i32) {
+    // SAFETY: `saved` came from dup() in redirect_stderr.
+    unsafe {
+        libc::dup2(saved, 2);
+    }
+}
+
+/// ALSA prints probe errors for unusable PCMs straight to stderr, which
+/// corrupts the TUI. Install a no-op error handler.
+fn silence_alsa_errors() {
+    #[cfg(target_os = "linux")]
+    unsafe {
+        unsafe extern "C" {
+            fn snd_lib_error_set_handler(handler: Option<unsafe extern "C" fn()>) -> i32;
+        }
+        unsafe extern "C" fn noop() {}
+        snd_lib_error_set_handler(Some(noop));
+    }
+}

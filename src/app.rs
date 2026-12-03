@@ -1,0 +1,596 @@
+//! TUI application state and key handling.
+
+use std::collections::VecDeque;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+use crate::audio::{self, DeviceEntry, Event, Level, Meters, Session};
+use crate::config::Config;
+use crate::dsp;
+use crate::engines::Style;
+
+const MAX_LOG: usize = 500;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Focus {
+    Input,
+    Output,
+    Voice,
+    Params,
+}
+
+impl Focus {
+    const ORDER: [Focus; 4] = [Focus::Input, Focus::Output, Focus::Voice, Focus::Params];
+
+    fn index(self) -> usize {
+        Self::ORDER.iter().position(|&f| f == self).unwrap()
+    }
+
+    fn next(self) -> Self {
+        Self::ORDER[(self.index() + 1) % 4]
+    }
+
+    fn prev(self) -> Self {
+        Self::ORDER[(self.index() + 3) % 4]
+    }
+}
+
+pub struct ParamSpec {
+    pub label: &'static str,
+    pub min: f64,
+    pub max: f64,
+    pub step: f64,
+    pub default: f64,
+    pub get: fn(&Config) -> f64,
+    pub set: fn(&mut Config, f64),
+    pub fmt: fn(f64) -> String,
+}
+
+impl ParamSpec {
+    pub fn is_toggle(&self) -> bool {
+        self.min == 0.0 && self.max == 1.0 && self.step == 1.0
+    }
+}
+
+fn fmt2(v: f64) -> String {
+    format!("{v:.2}")
+}
+
+fn fmt_signed(v: f64) -> String {
+    format!("{v:+.2}")
+}
+
+pub const PARAMS: &[ParamSpec] = &[
+    ParamSpec {
+        label: "話速",
+        min: 0.5,
+        max: 2.0,
+        step: 0.05,
+        default: 1.0,
+        get: |c| c.voice.speed_scale,
+        set: |c, v| c.voice.speed_scale = v,
+        fmt: fmt2,
+    },
+    ParamSpec {
+        label: "音高",
+        min: -0.15,
+        max: 0.15,
+        step: 0.01,
+        default: 0.0,
+        get: |c| c.voice.pitch_scale,
+        set: |c, v| c.voice.pitch_scale = v,
+        fmt: fmt_signed,
+    },
+    ParamSpec {
+        label: "抑揚",
+        min: 0.0,
+        max: 2.0,
+        step: 0.05,
+        default: 1.0,
+        get: |c| c.voice.intonation_scale,
+        set: |c, v| c.voice.intonation_scale = v,
+        fmt: fmt2,
+    },
+    ParamSpec {
+        label: "音量",
+        min: 0.0,
+        max: 2.0,
+        step: 0.05,
+        default: 1.0,
+        get: |c| c.voice.volume_scale,
+        set: |c, v| c.voice.volume_scale = v,
+        fmt: fmt2,
+    },
+    ParamSpec {
+        label: "VADしきい値",
+        min: -70.0,
+        max: -10.0,
+        step: 1.0,
+        default: -40.0,
+        get: |c| c.vad.threshold_db,
+        set: |c, v| c.vad.threshold_db = v,
+        fmt: |v| format!("{v:.0} dB"),
+    },
+    ParamSpec {
+        label: "無音判定",
+        min: 200.0,
+        max: 2000.0,
+        step: 50.0,
+        default: 600.0,
+        get: |c| c.vad.silence_ms as f64,
+        set: |c, v| c.vad.silence_ms = v as u32,
+        fmt: |v| format!("{v:.0} ms"),
+    },
+    ParamSpec {
+        label: "最短発話",
+        min: 100.0,
+        max: 1000.0,
+        step: 50.0,
+        default: 250.0,
+        get: |c| c.vad.min_speech_ms as f64,
+        set: |c, v| c.vad.min_speech_ms = v as u32,
+        fmt: |v| format!("{v:.0} ms"),
+    },
+    ParamSpec {
+        label: "最長発話",
+        min: 3.0,
+        max: 30.0,
+        step: 1.0,
+        default: 15.0,
+        get: |c| c.vad.max_utterance_s,
+        set: |c, v| c.vad.max_utterance_s = v,
+        fmt: |v| format!("{v:.0} s"),
+    },
+    ParamSpec {
+        label: "半二重",
+        min: 0.0,
+        max: 1.0,
+        step: 1.0,
+        default: 1.0,
+        get: |c| if c.vad.half_duplex { 1.0 } else { 0.0 },
+        set: |c, v| c.vad.half_duplex = v >= 0.5,
+        fmt: |v| {
+            if v >= 0.5 {
+                "オン".into()
+            } else {
+                "オフ".into()
+            }
+        },
+    },
+];
+
+pub struct LogLine {
+    pub time: String,
+    pub level: Level,
+    pub tag: &'static str,
+    pub text: String,
+}
+
+pub struct App {
+    pub cfg: Arc<Mutex<Config>>,
+    pub config_path: PathBuf,
+    /// Device lists; index 0 of the UI list is "system default" (`None`).
+    pub inputs: Vec<DeviceEntry>,
+    pub outputs: Vec<DeviceEntry>,
+    pub styles: Vec<Style>,
+    pub focus: Focus,
+    pub cursor: [usize; 4],
+    pub session: Option<Session>,
+    pub meters: Arc<Meters>,
+    pub muted: Arc<AtomicBool>,
+    pub refresh_styles: Arc<AtomicBool>,
+    pub logs: VecDeque<LogLine>,
+    pub editing: bool,
+    pub input_text: String,
+    pub show_help: bool,
+    pub quit: bool,
+    pub engines: Option<(bool, bool)>,
+    pub in_db: f32,
+    pub out_db: f32,
+    events_tx: Sender<Event>,
+    events_rx: Receiver<Event>,
+}
+
+impl App {
+    pub fn new(config: Config, config_path: PathBuf) -> Self {
+        let (events_tx, events_rx) = std::sync::mpsc::channel();
+        let mut app = Self {
+            cfg: Arc::new(Mutex::new(config)),
+            config_path,
+            inputs: Vec::new(),
+            outputs: Vec::new(),
+            styles: Vec::new(),
+            focus: Focus::Voice,
+            cursor: [0; 4],
+            session: None,
+            meters: Arc::new(Meters::default()),
+            muted: Arc::new(AtomicBool::new(false)),
+            refresh_styles: Arc::new(AtomicBool::new(false)),
+            logs: VecDeque::new(),
+            editing: false,
+            input_text: String::new(),
+            show_help: false,
+            quit: false,
+            engines: None,
+            in_db: -120.0,
+            out_db: -120.0,
+            events_tx,
+            events_rx,
+        };
+        app.refresh_devices();
+        audio::spawn_health(
+            app.cfg.clone(),
+            app.events_tx.clone(),
+            app.refresh_styles.clone(),
+        );
+        app
+    }
+
+    pub fn config(&self) -> std::sync::MutexGuard<'_, Config> {
+        self.cfg.lock().unwrap()
+    }
+
+    pub fn running(&self) -> bool {
+        self.session.is_some()
+    }
+
+    pub fn log(&mut self, level: Level, tag: &'static str, text: impl Into<String>) {
+        let text = text.into();
+        // stderr is redirected to the log file while the TUI runs.
+        eprintln!(
+            "{} [{tag}] {text}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+        );
+        if self.logs.len() >= MAX_LOG {
+            self.logs.pop_front();
+        }
+        self.logs.push_back(LogLine {
+            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            level,
+            tag,
+            text,
+        });
+    }
+
+    pub fn refresh_devices(&mut self) {
+        self.inputs = audio::input_devices();
+        self.outputs = audio::output_devices();
+        let (inp, out) = {
+            let c = self.config();
+            (c.input_device.clone(), c.output_device.clone())
+        };
+        self.cursor[0] = device_row(&self.inputs, inp.as_deref());
+        self.cursor[1] = device_row(&self.outputs, out.as_deref());
+    }
+
+    pub fn style_label(&self) -> String {
+        let id = self.config().style_id;
+        self.styles
+            .iter()
+            .find(|s| s.id == id)
+            .map(Style::label)
+            .unwrap_or_else(|| format!("style {id}"))
+    }
+
+    /// Drains worker events and decays the level meters. Called every frame.
+    pub fn tick(&mut self) {
+        while let Ok(ev) = self.events_rx.try_recv() {
+            match ev {
+                Event::Log(level, text) => {
+                    let tag = match level {
+                        Level::Info => "情報",
+                        Level::Warn => "警告",
+                        Level::Error => "エラー",
+                    };
+                    self.log(level, tag, text)
+                }
+                Event::Recognized(text) => self.log(Level::Info, "認識", text),
+                Event::Spoken(text) => {
+                    let voice = self.style_label();
+                    self.log(Level::Info, "再生", format!("{text}  ({voice})"));
+                }
+                Event::Engines { voicevox, whisper } => {
+                    if self.engines != Some((voicevox, whisper)) {
+                        if !voicevox {
+                            self.log(Level::Warn, "接続", "VOICEVOX エンジンに接続できません");
+                        }
+                        if !whisper {
+                            self.log(Level::Warn, "接続", "whisper-server に接続できません");
+                        }
+                    }
+                    self.engines = Some((voicevox, whisper));
+                }
+                Event::Styles(styles) => {
+                    let id = self.config().style_id;
+                    self.cursor[2] = styles.iter().position(|s| s.id == id).unwrap_or(0);
+                    self.log(
+                        Level::Info,
+                        "情報",
+                        format!("{} 個のボイスを読み込みました", styles.len()),
+                    );
+                    self.styles = styles;
+                }
+                Event::StreamError(text) => {
+                    self.log(Level::Error, "音声", text);
+                    self.stop();
+                }
+            }
+        }
+        let (inp, out) = self.meters.take_peaks();
+        self.in_db = decay(self.in_db, dsp::peak_db(inp));
+        self.out_db = decay(self.out_db, dsp::peak_db(out));
+    }
+
+    pub fn start(&mut self) {
+        if self.running() {
+            return;
+        }
+        match Session::start(
+            self.cfg.clone(),
+            self.meters.clone(),
+            self.muted.clone(),
+            self.events_tx.clone(),
+        ) {
+            Ok(s) => {
+                let msg = format!(
+                    "変換開始: {} ({} Hz) → {} ({} Hz)",
+                    s.input_name, s.input_rate, s.output_name, s.output_rate
+                );
+                self.session = Some(s);
+                self.log(Level::Info, "状態", msg);
+            }
+            Err(e) => self.log(Level::Error, "音声", format!("開始できません: {e:#}")),
+        }
+    }
+
+    pub fn stop(&mut self) {
+        if self.session.take().is_some() {
+            self.log(Level::Info, "状態", "変換停止");
+        }
+    }
+
+    fn restart_if_running(&mut self) {
+        if self.running() {
+            self.stop();
+            self.start();
+        }
+    }
+
+    pub fn save(&mut self) {
+        let result = self.config().save(&self.config_path);
+        match result {
+            Ok(()) => {
+                let msg = format!("設定を保存しました: {}", self.config_path.display());
+                self.log(Level::Info, "情報", msg)
+            }
+            Err(e) => self.log(Level::Error, "エラー", format!("{e:#}")),
+        }
+    }
+
+    fn list_len(&self, focus: Focus) -> usize {
+        match focus {
+            Focus::Input => self.inputs.len() + 1,
+            Focus::Output => self.outputs.len() + 1,
+            Focus::Voice => self.styles.len(),
+            Focus::Params => PARAMS.len(),
+        }
+    }
+
+    fn move_cursor(&mut self, delta: isize) {
+        let len = self.list_len(self.focus);
+        if len == 0 {
+            return;
+        }
+        let i = self.focus.index();
+        self.cursor[i] = (self.cursor[i] as isize + delta).rem_euclid(len as isize) as usize;
+    }
+
+    fn choose(&mut self) {
+        let row = self.cursor[self.focus.index()];
+        match self.focus {
+            Focus::Input => {
+                let dev = row.checked_sub(1).and_then(|i| self.inputs.get(i).cloned());
+                self.config().input_device = dev.as_ref().map(|d| d.id.clone());
+                self.log(
+                    Level::Info,
+                    "設定",
+                    format!("入力: {}", describe(dev.as_ref())),
+                );
+                self.restart_if_running();
+            }
+            Focus::Output => {
+                let dev = row
+                    .checked_sub(1)
+                    .and_then(|i| self.outputs.get(i).cloned());
+                self.config().output_device = dev.as_ref().map(|d| d.id.clone());
+                self.log(
+                    Level::Info,
+                    "設定",
+                    format!("出力: {}", describe(dev.as_ref())),
+                );
+                self.restart_if_running();
+            }
+            Focus::Voice => {
+                if let Some(style) = self.styles.get(row).cloned() {
+                    self.config().style_id = style.id;
+                    self.log(Level::Info, "設定", format!("ボイス: {}", style.label()));
+                }
+            }
+            Focus::Params => self.adjust(1.0),
+        }
+    }
+
+    fn adjust(&mut self, steps: f64) {
+        if self.focus != Focus::Params {
+            return;
+        }
+        let spec = &PARAMS[self.cursor[3]];
+        let mut c = self.config();
+        let current = (spec.get)(&c);
+        let v = if spec.is_toggle() {
+            1.0 - current
+        } else {
+            ((current + spec.step * steps) / spec.step).round() * spec.step
+        };
+        (spec.set)(&mut c, v.clamp(spec.min, spec.max));
+    }
+
+    fn reset_param(&mut self) {
+        if self.focus == Focus::Params {
+            let spec = &PARAMS[self.cursor[3]];
+            (spec.set)(&mut self.config(), spec.default);
+        }
+    }
+
+    fn submit_text(&mut self) {
+        let text = std::mem::take(&mut self.input_text);
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        match &self.session {
+            Some(s) => {
+                s.speak(text.to_string());
+                self.log(Level::Info, "入力", text.to_string());
+            }
+            None => self.log(
+                Level::Warn,
+                "入力",
+                "読み上げるには Space で変換を開始してください",
+            ),
+        }
+    }
+
+    pub fn on_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.quit = true;
+            return;
+        }
+        if self.editing {
+            match key.code {
+                KeyCode::Enter => self.submit_text(),
+                KeyCode::Esc => self.editing = false,
+                KeyCode::Backspace => {
+                    self.input_text.pop();
+                }
+                KeyCode::Char(c) => self.input_text.push(c),
+                _ => {}
+            }
+            return;
+        }
+        if self.show_help {
+            self.show_help = false;
+            return;
+        }
+        let big = if key.modifiers.contains(KeyModifiers::SHIFT) {
+            10.0
+        } else {
+            1.0
+        };
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Char(' ') => {
+                if self.running() {
+                    self.stop()
+                } else {
+                    self.start()
+                }
+            }
+            KeyCode::Tab => self.focus = self.focus.next(),
+            KeyCode::BackTab => self.focus = self.focus.prev(),
+            KeyCode::Up | KeyCode::Char('k') => self.move_cursor(-1),
+            KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
+            KeyCode::PageUp => self.move_cursor(-10),
+            KeyCode::PageDown => self.move_cursor(10),
+            KeyCode::Enter => self.choose(),
+            KeyCode::Left | KeyCode::Char('h') => self.adjust(-big),
+            KeyCode::Right | KeyCode::Char('l') => self.adjust(big),
+            KeyCode::Char('H') => self.adjust(-10.0),
+            KeyCode::Char('L') => self.adjust(10.0),
+            KeyCode::Delete | KeyCode::Char('d') => self.reset_param(),
+            KeyCode::Char('i') | KeyCode::Char('/') => self.editing = true,
+            KeyCode::Char('x') => {
+                if let Some(s) = &self.session {
+                    s.flush();
+                    self.log(Level::Info, "状態", "再生を中止しました");
+                }
+            }
+            KeyCode::Char('m') => {
+                let muted = !self.muted.fetch_xor(true, Ordering::SeqCst);
+                let msg = if muted {
+                    "ミュート: 認識のみ行います"
+                } else {
+                    "ミュート解除"
+                };
+                self.log(Level::Info, "状態", msg);
+            }
+            KeyCode::Char('r') => {
+                self.refresh_devices();
+                self.refresh_styles.store(true, Ordering::SeqCst);
+                self.log(Level::Info, "情報", "デバイスとボイスを読み直しています");
+            }
+            KeyCode::Char('s') => self.save(),
+            KeyCode::Char('?') => self.show_help = true,
+            _ => {}
+        }
+    }
+}
+
+fn describe(dev: Option<&DeviceEntry>) -> String {
+    dev.map(|d| format!("{} ({})", d.label, d.id))
+        .unwrap_or_else(|| "既定のデバイス".into())
+}
+
+/// UI row of the configured device; row 0 is "system default".
+pub fn device_row(devices: &[DeviceEntry], chosen: Option<&str>) -> usize {
+    chosen
+        .and_then(|n| {
+            devices
+                .iter()
+                .position(|d| d.id == n || d.id.split_once(':').is_some_and(|(_, id)| id == n))
+        })
+        .map(|i| i + 1)
+        .unwrap_or(0)
+}
+
+/// Peak meter ballistics: instant attack, ~20 dB/s release at 30 fps.
+fn decay(current: f32, new: f32) -> f32 {
+    new.max(current - 0.7).max(-120.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn params_defaults_match_config() {
+        let c = Config::default();
+        for p in PARAMS {
+            assert_eq!((p.get)(&c), p.default, "{}", p.label);
+            assert!(p.min <= p.default && p.default <= p.max, "{}", p.label);
+        }
+    }
+
+    #[test]
+    fn focus_cycles() {
+        assert_eq!(Focus::Params.next(), Focus::Input);
+        assert_eq!(Focus::Input.prev(), Focus::Params);
+    }
+
+    #[test]
+    fn device_row_lookup() {
+        let d = |id: &str| DeviceEntry {
+            id: id.into(),
+            label: "x".into(),
+        };
+        let devs = vec![d("alsa:default"), d("alsa:pipewire")];
+        assert_eq!(device_row(&devs, None), 0);
+        assert_eq!(device_row(&devs, Some("alsa:pipewire")), 2);
+        assert_eq!(device_row(&devs, Some("pipewire")), 2);
+        assert_eq!(device_row(&devs, Some("zz")), 0);
+    }
+}
