@@ -182,13 +182,14 @@ pub struct App {
     pub session: Option<Session>,
     pub meters: Arc<Meters>,
     pub muted: Arc<AtomicBool>,
-    pub refresh_styles: Arc<AtomicBool>,
     pub logs: VecDeque<LogLine>,
     pub editing: bool,
     pub input_text: String,
     pub show_help: bool,
     pub quit: bool,
-    pub engines: Option<(bool, bool)>,
+    /// `None` while loading.
+    pub voicevox_ok: Option<bool>,
+    pub whisper_ok: Option<bool>,
     pub in_db: f32,
     pub out_db: f32,
     events_tx: Sender<Event>,
@@ -209,24 +210,21 @@ impl App {
             session: None,
             meters: Arc::new(Meters::default()),
             muted: Arc::new(AtomicBool::new(false)),
-            refresh_styles: Arc::new(AtomicBool::new(false)),
             logs: VecDeque::new(),
             editing: false,
             input_text: String::new(),
             show_help: false,
             quit: false,
-            engines: None,
+            voicevox_ok: None,
+            whisper_ok: None,
             in_db: -120.0,
             out_db: -120.0,
             events_tx,
             events_rx,
         };
         app.refresh_devices();
-        audio::spawn_health(
-            app.cfg.clone(),
-            app.events_tx.clone(),
-            app.refresh_styles.clone(),
-        );
+        audio::spawn_voicevox_init(app.cfg.clone(), app.events_tx.clone());
+        audio::spawn_whisper_init(app.cfg.clone(), app.events_tx.clone());
         app
     }
 
@@ -293,17 +291,8 @@ impl App {
                     let voice = self.style_label();
                     self.log(Level::Info, "再生", format!("{text}  ({voice})"));
                 }
-                Event::Engines { voicevox, whisper } => {
-                    if self.engines != Some((voicevox, whisper)) {
-                        if !voicevox {
-                            self.log(Level::Warn, "接続", "VOICEVOX エンジンに接続できません");
-                        }
-                        if !whisper {
-                            self.log(Level::Warn, "接続", "whisper-server に接続できません");
-                        }
-                    }
-                    self.engines = Some((voicevox, whisper));
-                }
+                Event::VoicevoxReady(ok) => self.voicevox_ok = Some(ok),
+                Event::WhisperReady(ok) => self.whisper_ok = Some(ok),
                 Event::Styles(styles) => {
                     let id = self.config().style_id;
                     self.cursor[2] = styles.iter().position(|s| s.id == id).unwrap_or(0);
@@ -530,8 +519,12 @@ impl App {
             }
             KeyCode::Char('r') => {
                 self.refresh_devices();
-                self.refresh_styles.store(true, Ordering::SeqCst);
-                self.log(Level::Info, "情報", "デバイスとボイスを読み直しています");
+                self.log(Level::Info, "情報", "デバイス一覧を読み直しました");
+                if self.whisper_ok == Some(false) {
+                    // e.g. the model download failed: try again.
+                    self.whisper_ok = None;
+                    audio::spawn_whisper_init(self.cfg.clone(), self.events_tx.clone());
+                }
             }
             KeyCode::Char('s') => self.save(),
             KeyCode::Char('?') => self.show_help = true,

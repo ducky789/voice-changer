@@ -1,8 +1,10 @@
-# vvchanger 仕様書
+# vvc 仕様書
 
-マイクの声を **音声認識(whisper.cpp) → VOICEVOX で再合成** して、別の声で出力デバイスへ流す Rust 製 TUI ボイスチェンジャー。VOICEVOX は **VOICEVOX CORE をプロセス内に埋め込んで**使う(エンジンの別起動は不要)。
+マイクの声を **音声認識(whisper.cpp) → VOICEVOX で再合成** して、別の声で出力デバイスへ流す Rust 製 TUI ボイスチェンジャー。コマンド名は `vvc`。
 
-> RVC などの「声質変換 AI」は使わない。認識(whisper.cpp)と合成(VOICEVOX)はどちらもニューラルネットのモデルを使うが、すべてローカルで動き、クラウドには何も送らない。
+whisper.cpp と VOICEVOX CORE はどちらも **プロセス内に組み込む**。別に起動するサーバーは無い。
+
+> RVC などの「声質変換 AI」は使わない。認識(whisper.cpp)と合成(VOICEVOX)はどちらもニューラルネットのモデルを使うが、すべてローカルで動き、クラウドには何も送らない(初回の whisper モデルのダウンロードを除く)。
 
 ## 1. 目的と範囲
 
@@ -11,48 +13,52 @@
 | マイク入力の発話区間を検出し、文字に起こして VOICEVOX の声で読み上げる | 声質をリアルタイムに変える(RVC 等) |
 | 入力・出力デバイス、ボイス(話者・スタイル)、読み上げパラメータを TUI で設定 | GUI |
 | 変換の開始・停止、再生の中止、ミュート | 日本語以外への翻訳 |
-| 文字入力からの読み上げ | whisper.cpp の埋め込み(別プロセスの whisper-server を使う) |
-| NixOS 向け flake(パッケージ、whisper-server の systemd サービス) | Windows / macOS 向けのパッケージ |
+| 文字入力からの読み上げ | HTTP の外部エンジン(voicevox-engine、whisper-server)との連携 |
+| NixOS 向け flake | Windows / macOS 向けのパッケージ |
 
 想定用途は通話や配信。出力デバイスに PipeWire の仮想マイク(例: `plan-c-wired.md` の `vc_out`)を選べば、通話アプリにはその声が届く。
 
 ## 2. 全体構成
 
 ```
- ┌──────────┐  f32 mono  ┌──────────────┐ 16kHz WAV ┌────────────────┐
- │ cpal 入力 │──ring────▶│ VAD スレッド  │──────────▶│ STT ワーカー     │── HTTP ──▶ whisper-server
- └──────────┘            │ (発話区間検出) │           │                 │◀── text ──
-                         └──────────────┘           └───────┬────────┘
-                                ▲ 再生中は入力を無視               │ text
- TUI の文字入力 ────────────────────────────────────────────────┤
-                                                              ▼
- ┌──────────┐  f32 mono                               ┌────────────────────────────┐
- │ cpal 出力 │◀──ring──────────────────────────────────│ TTS ワーカー                │
- └──────────┘                                         │  埋め込み: VOICEVOX CORE    │
-                                                      │  (libvoicevox_core.so)     │
-                                                      │  HTTP: voicevox-engine     │
-                                                      └────────────────────────────┘
+ ┌──────────┐  f32 mono  ┌──────────────┐ 16kHz f32 ┌──────────────────────┐
+ │ cpal 入力 │──ring────▶│ VAD スレッド  │──────────▶│ STT ワーカー           │
+ └──────────┘            │ (発話区間検出) │           │ whisper.cpp (whisper-rs)│
+                         └──────────────┘           └──────────┬───────────┘
+                                ▲ 再生中は入力を無視                  │ text
+ TUI の文字入力 ───────────────────────────────────────────────────┤
+                                                                 ▼
+ ┌──────────┐  f32 mono                               ┌──────────────────────┐
+ │ cpal 出力 │◀──ring──────────────────────────────────│ TTS ワーカー           │
+ └──────────┘                                         │ VOICEVOX CORE (dlopen)│
+                                                      └──────────────────────┘
 ```
 
 - **cpal**(ALSA バックエンド)で音声を入出力する。PipeWire 環境では `alsa:pipewire` / `alsa:default` を選ぶと PipeWire に接続される。
 - 音声データはロックフリーのリングバッファ(`ringbuf`)でスレッド間を渡す。オーディオのコールバックではロックも I/O もしない。
 - UI とワーカーのやり取りは `std::sync::mpsc` のメッセージで行う。
 
-### 2.1 VOICEVOX の組み込み方
+### 2.1 whisper.cpp の組み込み
+
+- **whisper-rs** crate(whisper.cpp の Rust バインディング)を使う。whisper.cpp はビルド時にソースからコンパイルし、静的にリンクする(cmake と libclang が必要)。
+- モデル(ggml 形式)は設定 `whisper_model` で指定する。
+  - 名前(`small`、`large-v3-turbo-q5_0` など)を書くと、初回に Hugging Face(`ggerganov/whisper.cpp`)から `~/.cache/vvchanger/models/ggml-<名前>.bin` へダウンロードする。進み具合はログ欄に出る。途中で失敗したら `r` キーで再試行できる。
+  - `.bin` のパスを書くと、そのファイルを使う(ダウンロードしない)。
+- 読み込みに成功したモデルだけを覚えておく(失敗したら再試行できるようにするため)。
+- 推論は貪欲法(greedy)、温度 0、発話ごとに文脈を引き継がない(`no_context`)。1.1 秒より短い音声は無音で埋める。
+- スレッド数は `whisper_threads`(0 なら CPU コア数、最大 8)。
+- **CPU 最適化**: Nix のコンパイララッパーは `-march=native` を外すので、そのままだと SIMD 無しでビルドされて遅い。flake では x86_64 向けに AVX2/FMA/F16C(x86-64-v3、Haswell 以降)を明示し、OpenMP も有効にしている。
+- GPU 版は Cargo feature `cuda` / `vulkan` でビルドできる(flake には未収録)。
+
+### 2.2 VOICEVOX CORE の組み込み
 
 公式の Rust crate `voicevox_core` は crates.io に公開されていない。そのため **VOICEVOX CORE の C API(`libvoicevox_core.so`)を実行時に `dlopen`(`libloading`)で読み込む**。
 
 - 必要なもの: `libvoicevox_core.so`、`libvoicevox_onnxruntime.so`、音声モデル(`*.vvm`)、Open JTalk 辞書。
 - nixpkgs の `voicevox-core`(0.16 系)の `wrapped` 出力に、ライブラリ・ONNX Runtime・モデルがそろっている。辞書は flake で別に取得する。
-- 実行時に読み込むので、vvchanger 本体のビルドは VOICEVOX(unfree)に依存しない。VOICEVOX CORE が無い環境では HTTP バックエンドで動く。
-- 初期化時に全モデルのメタデータだけを読み、モデル本体は **そのボイスを初めて使うときに読み込む**(起動を速く、メモリを少なくするため)。
-- VOICEVOX CORE はグローバルに 1 つだけ作る。初期化に失敗したらその結果を覚えておき、再起動するまで再試行しない。
-
-| バックエンド | 設定 `voicevox_backend` | 内容 |
-| --- | --- | --- |
-| 自動(既定) | `auto` | VOICEVOX CORE のディレクトリが設定されていれば埋め込み、なければ HTTP |
-| 埋め込み | `embedded` | VOICEVOX CORE をプロセス内で使う |
-| HTTP | `http` | 別に起動した voicevox-engine(`voicevox_url`)を使う |
+- 実行時に読み込むので、vvc 本体のビルドは VOICEVOX(unfree)に依存しない。
+- 初期化時に全モデルのメタデータだけを読み、モデル本体は **そのボイスを初めて使うときに読み込む**。
+- VOICEVOX CORE はグローバルに 1 つだけ作る。初期化に失敗したらその結果を覚えておき、再起動するまで再試行しない(原因は設定の誤りなので)。
 
 VOICEVOX CORE のディレクトリは次の 2 つのレイアウトに対応する。
 
@@ -61,17 +67,17 @@ VOICEVOX CORE のディレクトリは次の 2 つのレイアウトに対応す
 | nixpkgs `voicevox-core.wrapped` | `lib/libvoicevox_core.so` | `lib/` | `lib/model/*.vvm` | 別指定 |
 | 公式ダウンローダー | `c_api/lib/libvoicevox_core.so` | `onnxruntime/lib/` | `models/vvms/*.vvm` | `dict/open_jtalk_dic_utf_8-1.11` |
 
-### 2.2 スレッド
+### 2.3 スレッド
 
 | スレッド | 役割 |
 | --- | --- |
 | UI(メイン) | 画面描画、キー入力、設定の保存 |
 | cpal 入力コールバック | 入力をモノラル f32 にしてリングへ書く。ピークレベルを記録する |
 | VAD | 20ms ごとに RMS を計算し、発話区間を切り出して STT へ送る |
-| STT ワーカー | 16kHz / 16bit WAV にして whisper-server へ POST する |
+| STT ワーカー | whisper で文字に起こす(whisper の作業領域はこのスレッドが持つ) |
 | TTS ワーカー | VOICEVOX で合成し、出力リングへ書く |
 | cpal 出力コールバック | 出力リングから読み、全チャンネルへ同じ値を書く。空なら無音 |
-| ヘルスチェック | 3 秒ごとにエンジンの状態を確認する。埋め込みの場合は初回に VOICEVOX CORE を初期化する |
+| 初期化(2 本) | 起動時に VOICEVOX CORE と whisper モデルを並行して読み込み、結果をヘッダーに出す |
 
 ## 3. 処理の詳細
 
@@ -88,28 +94,34 @@ VOICEVOX CORE のディレクトリは次の 2 つのレイアウトに対応す
 
 しきい値はマイクのノイズより上にする。レベルメーターの `│` がしきい値の位置。
 
-### 3.2 音声認識(whisper-server)
+### 3.2 音声認識
 
-- 区間の音声を 16kHz にリサンプリングし(4 次ローパス + 線形補間)、16bit PCM WAV にする。
-- `POST {whisper_url}/inference` に multipart で送る(`file`, `response_format=json`, `language`, `temperature=0`)。
-- 返ってきた `text` から `(音楽)` や `[BLANK_AUDIO]` などの括弧書き(非音声の注記)を取り除き、改行をつなげる。
+- 区間の音声を 16kHz にリサンプリングする(4 次ローパス + 線形補間)。
+- whisper の結果から `(音楽)` や `[BLANK_AUDIO]` などの括弧書き(非音声の注記)を取り除き、セグメントをつなげる。
 - 空文字列や、無音で whisper がよく出す決まり文句(`ignore_phrases`)だけの結果は捨てる。
 
 ### 3.3 音声合成
 
-1. 音声クエリを作る(埋め込み: `voicevox_synthesizer_create_audio_query`、HTTP: `POST /audio_query`)。
+1. `voicevox_synthesizer_create_audio_query` で音声クエリを作る。
 2. クエリの `speedScale` / `pitchScale` / `intonationScale` / `volumeScale` を設定値で上書きする。
-3. 合成して WAV を受け取り(埋め込み: `voicevox_synthesizer_synthesis`、HTTP: `POST /synthesis`)、出力デバイスのサンプルレートにリサンプリングして出力リングへ書く。
+3. `voicevox_synthesizer_synthesis` で WAV を作り、出力デバイスのサンプルレートにリサンプリングして出力リングへ書く。
 4. 再生待ちの音声は順番に再生する。「再生中止」で、待ちの文と再生中の音声を捨てる(世代番号で古いジョブを無効にする)。
 
 ### 3.4 ボイス
 
-- 埋め込みでは各モデルのメタデータ、HTTP では `GET /speakers` から一覧を作り、`type == "talk"` のスタイルを「話者名 / スタイル名」として並べる。
+- 各モデルのメタデータから一覧を作り、`type == "talk"` のスタイルを「話者名 / スタイル名」として並べる。
 - ボイスを変えると、次の合成から新しいスタイル ID が使われる。
 
 ### 3.5 遅延の目安
 
-発話の終わりから声が出るまで: `silence_ms`(既定 600ms)+ 認識時間 + 合成時間。CPU のみ・whisper small の場合、短い文で 1〜3 秒程度。VOICEVOX CORE(CPU)の合成は 3 秒の音声で 1〜1.5 秒程度(初回はモデル読み込みが加わる)。
+発話の終わりから声が出るまで: `silence_ms`(既定 600ms)+ 認識時間 + 合成時間。
+
+| 処理 | 計測値(CPU のみ、16 スレッドの x86_64) |
+| --- | --- |
+| whisper tiny で 3.5 秒の音声を認識 | 0.3〜0.4 秒(SIMD 有効時) |
+| VOICEVOX で 3.5 秒の音声を合成 | 1.5 秒前後(初回はモデル読み込みを含む) |
+
+small 以上のモデルでは認識時間が数倍になる。
 
 ## 4. TUI
 
@@ -138,6 +150,7 @@ VOICEVOX CORE のディレクトリは次の 2 つのレイアウトに対応す
  Space:開始/停止 Tab:移動 Enter:決定 ←→:調整 i:文字入力 x:再生中止 m:ミュート ?:ヘルプ q:終了
 ```
 
+- ヘッダーのエンジン表示: `…` 読み込み中、`✓` 使用可能、`✗` 失敗(理由はログ欄)。
 - デバイスは ALSA で同じ名前のものが多いので、**デバイス ID を先頭に**、名前を灰色で後ろに出す。
 - 既定値から変えた設定値は黄色で表示する。
 
@@ -154,7 +167,7 @@ VOICEVOX CORE のディレクトリは次の 2 つのレイアウトに対応す
 | `i` / `/` | 文字入力モード(`Enter` で読み上げ、続けて入力できる。`Esc` で抜ける) |
 | `x` | 再生中止(再生待ちも捨てる) |
 | `m` | ミュート切り替え(認識はするが読み上げない) |
-| `r` | デバイス一覧とボイス一覧を読み直す |
+| `r` | デバイス一覧を読み直す。whisper の読み込みに失敗していたら再試行する |
 | `s` | 設定を保存 |
 | `?` | ヘルプの表示(何かキーで閉じる) |
 | `q` / `Esc` / `Ctrl+C` | 終了(設定は自動保存) |
@@ -182,12 +195,11 @@ VOICEVOX CORE のディレクトリは次の 2 つのレイアウトに対応す
 ```toml
 input_device = "alsa:pipewire"      # 省略時はシステムの既定デバイス
 output_device = "alsa:pipewire"
-voicevox_backend = "auto"           # auto / embedded / http
-# voicevox_core_dir = "/path/to/voicevox_core"   # 省略時は $VVCHANGER_VOICEVOX_CORE
-# open_jtalk_dict = "/path/to/open_jtalk_dic_utf_8-1.11"  # 省略時は $VVCHANGER_OPEN_JTALK_DICT
+# voicevox_core_dir = "/path/to/voicevox_core"            # 省略時は $VVCHANGER_VOICEVOX_CORE
+# open_jtalk_dict = "/path/to/open_jtalk_dic_utf_8-1.11"   # 省略時は $VVCHANGER_OPEN_JTALK_DICT
 voicevox_cpu_threads = 0            # 0 = ライブラリの既定
-voicevox_url = "http://127.0.0.1:50021"   # http バックエンド用
-whisper_url = "http://127.0.0.1:8178"
+whisper_model = "small"             # モデル名、または .bin ファイルのパス
+whisper_threads = 0                 # 0 = 自動
 language = "ja"
 style_id = 3
 ignore_phrases = ["ご視聴ありがとうございました", "チャンネル登録をお願いします"]
@@ -208,41 +220,51 @@ half_duplex = true
 
 デバイスは cpal のデバイス ID(`alsa:pipewire` など)で保存する。`pipewire` のようにホスト名を省いた ID や、表示名でも見つけられる。
 
-### 5.1 環境変数
+### 5.1 whisper のモデル
+
+| モデル | サイズ | 目安 |
+| --- | --- | --- |
+| `tiny` | 75MB | 速いが日本語の誤認識が多い。動作確認向け |
+| `base` | 142MB | |
+| `small`(既定) | 466MB | CPU でも実用的な速さ |
+| `medium` | 1.5GB | |
+| `large-v3-turbo-q5_0` | 547MB | 精度が高い。CPU では遅め、GPU 向け |
+
+### 5.2 環境変数
 
 | 変数 | 内容 |
 | --- | --- |
 | `VVCHANGER_VOICEVOX_CORE` | VOICEVOX CORE のディレクトリ(設定ファイルが優先) |
 | `VVCHANGER_OPEN_JTALK_DICT` | Open JTalk 辞書のディレクトリ(設定ファイルが優先) |
-| `VVCHANGER_DUMP_DIR` | 指定すると、whisper に送った発話を WAV で保存する(デバッグ用) |
+| `VVCHANGER_DUMP_DIR` | 指定すると、whisper に渡した発話を WAV で保存する(デバッグ用) |
+| `GGML_*` | ビルド時に whisper.cpp の CMake 設定として渡される |
 
-### 5.2 ログ
+### 5.3 ログ
 
-TUI の表示中は、標準エラー出力をログファイル `$XDG_STATE_HOME/vvchanger/vvchanger.log`(通常 `~/.local/state/vvchanger/vvchanger.log`)へ切り替える。VOICEVOX CORE や ALSA のメッセージで画面が崩れないようにするため。TUI のログ欄の内容も同じファイルに書く。
+TUI の表示中は、標準エラー出力をログファイル `$XDG_STATE_HOME/vvchanger/vvchanger.log`(通常 `~/.local/state/vvchanger/vvchanger.log`)へ切り替える。VOICEVOX CORE や ALSA のメッセージで画面が崩れないようにするため。TUI のログ欄の内容も同じファイルに書く。whisper.cpp のログは捨てる。
 
 ## 6. コマンドライン
 
 ```
-vvchanger [OPTIONS]
+vvc [OPTIONS]
 
   --list-devices              入出力デバイスの ID と名前を出して終了
   --input <ID>                入力デバイス(設定ファイルより優先)
   --output <ID>               出力デバイス
-  --backend <auto|embedded|http>
+  --whisper-model <NAME|PATH> whisper のモデル
   --voicevox-core <DIR>       VOICEVOX CORE のディレクトリ
   --open-jtalk-dict <DIR>     Open JTalk 辞書のディレクトリ
-  --voicevox-url <URL>        voicevox-engine の URL(http バックエンド)
-  --whisper-url <URL>         whisper-server の URL
   --style <ID>                VOICEVOX のスタイル ID
   --start                     起動と同時に変換を始める
   --say <TEXT> [--wav <PATH>] TUI を出さずに合成だけ行う(動作確認用)
+  --transcribe <WAV>          TUI を出さずに WAV ファイルを文字に起こす(動作確認用)
   --config <PATH>             設定ファイルのパス
 ```
 
 ## 7. エラー処理
 
-- whisper-server に接続できないときは、ヘッダーに `✗` を出し、ログに理由を書く。変換は止めず、接続が戻れば次の発話から処理される。
-- VOICEVOX CORE の初期化に失敗したときは、ヘッダーの VOICEVOX を `✗` にし、ログに理由を出す(設定を直して再起動)。
+- VOICEVOX CORE または whisper モデルの読み込みに失敗したときは、ヘッダーを `✗` にし、ログ欄に理由を出す。
+- whisper モデルのダウンロードは、接続に 20 秒以上かかるアドレスを飛ばして次のアドレスを試す(IPv6 が通らない環境で止まらないように)。途中で切れたファイルは捨てる。
 - デバイスが開けないときは変換を開始せず、ログにエラーを出す。
 - オーディオストリームのエラー(デバイスの抜去など)はログに出し、変換を止める。
 - パニックしたときも端末と標準エラー出力を元に戻す。
@@ -253,14 +275,12 @@ vvchanger [OPTIONS]
 
 | 出力 | 内容 |
 | --- | --- |
-| `packages.<system>.vvchanger` | TUI 本体(VOICEVOX は同梱しない。HTTP か、自分で用意した VOICEVOX CORE を使う) |
-| `packages.<system>.vvchanger-full`(= `default`) | VOICEVOX CORE と Open JTalk 辞書を埋め込んだ版(ラッパーが環境変数を設定) |
-| `packages.<system>.whisper` | whisper-server の起動スクリプト(初回にモデルをダウンロード) |
+| `packages.<system>.vvchanger` | `vvc` 本体(whisper.cpp 組み込み、VOICEVOX CORE は含まない) |
+| `packages.<system>.vvchanger-full`(= `default`) | VOICEVOX CORE と Open JTalk 辞書の場所を設定したラッパー付き |
 | `packages.<system>.open-jtalk-dict` | Open JTalk 辞書 1.11 |
-| `apps.<system>.default` | `nix run` で `vvchanger-full` を起動 |
-| `apps.<system>.whisper` | `nix run .#whisper` で whisper-server を起動 |
-| `devShells.<system>.default` | Rust ツールチェーン、`pkg-config`、`alsa-lib`。VOICEVOX CORE の環境変数も設定済み |
-| `nixosModules.default` | TUI のインストールと whisper-server(必要なら voicevox-engine)の systemd サービス |
+| `apps.<system>.default` | `nix run` で `vvc` を起動 |
+| `devShells.<system>.default` | Rust ツールチェーン、`pkg-config`、`alsa-lib`、`cmake`、libclang。VOICEVOX CORE と ggml の環境変数も設定済み |
+| `nixosModules.default` | `vvc` のインストール |
 | `overlays.default` | `pkgs.vvchanger`、`pkgs.vvchanger-full` を追加 |
 
 対象システム: `x86_64-linux`, `aarch64-linux`。VOICEVOX の音声モデルと ONNX Runtime は unfree なので、flake 内部では該当パッケージだけ unfree を許可している。
@@ -268,9 +288,9 @@ vvchanger [OPTIONS]
 ### 8.2 すぐ試す
 
 ```sh
-nix run .#whisper            # 端末 1: whisper-server(初回は small モデルを約 470MB ダウンロード)
-nix run .                    # 端末 2: vvchanger(VOICEVOX CORE 埋め込み)
-nix run . -- --say "こんにちは" --wav test.wav   # 合成だけ試す
+nix run .                                   # TUI を起動(初回は whisper の small モデルを約 470MB ダウンロード)
+nix run . -- --say "こんにちは" --wav test.wav
+nix run . -- --transcribe test.wav
 ```
 
 ### 8.3 NixOS モジュール
@@ -286,15 +306,9 @@ nix run . -- --say "こんにちは" --wav test.wav   # 合成だけ試す
         ({ lib, ... }: {
           # VOICEVOX の音声モデルと ONNX Runtime は unfree
           nixpkgs.config.allowUnfreePredicate = pkg:
-            builtins.elem (lib.getName pkg) [
-              "voicevox-core" "voicevox-models" "voicevox-onnxruntime" "voicevox-engine"
-            ];
+            builtins.elem (lib.getName pkg) [ "voicevox-core" "voicevox-models" "voicevox-onnxruntime" ];
 
-          services.vvchanger = {
-            enable = true;             # VOICEVOX CORE 埋め込み版をインストール
-            whisper.enable = true;     # whisper-server を 127.0.0.1:8178 で起動
-            whisper.model = "small";   # 初回起動時に Hugging Face からダウンロード
-          };
+          services.vvchanger.enable = true;
         })
       ];
     };
@@ -304,34 +318,20 @@ nix run . -- --say "こんにちは" --wav test.wav   # 合成だけ試す
 
 | オプション | 既定値 | 説明 |
 | --- | --- | --- |
-| `services.vvchanger.enable` | `false` | TUI を `environment.systemPackages` に入れる |
-| `services.vvchanger.embedVoicevox` | `true` | VOICEVOX CORE 埋め込み版を使う(`false` なら本体のみ) |
-| `services.vvchanger.package` | 上の設定に従う | TUI のパッケージ |
-| `services.vvchanger.whisper.enable` | `false` | `vvchanger-whisper.service` を作る |
-| `services.vvchanger.whisper.package` | `pkgs.whisper-cpp` | GPU を使うなら `pkgs.whisper-cpp.override { cudaSupport = true; }` |
-| `services.vvchanger.whisper.host` / `port` | `127.0.0.1` / `8178` | 待ち受けアドレス |
-| `services.vvchanger.whisper.model` | `"small"` | ggml モデル名(`base`, `small`, `medium`, `large-v3-turbo-q5_0` など) |
-| `services.vvchanger.whisper.modelFile` | `null` | モデルファイルのパス。指定するとダウンロードしない |
-| `services.vvchanger.whisper.language` | `"ja"` | 認識する言語 |
-| `services.vvchanger.whisper.threads` | `4` | 推論スレッド数 |
-| `services.vvchanger.whisper.extraArgs` | `[]` | 追加の引数 |
-| `services.vvchanger.voicevox.enable` | `false` | `vvchanger-voicevox.service`(voicevox-engine)を作る。HTTP バックエンドを使うときだけ必要 |
-| `services.vvchanger.voicevox.package` | `pkgs.voicevox-engine` | エンジンのパッケージ |
-| `services.vvchanger.voicevox.host` / `port` | `127.0.0.1` / `50021` | 待ち受けアドレス |
-| `services.vvchanger.voicevox.cpuThreads` | `null` | 合成スレッド数 |
-| `services.vvchanger.voicevox.extraArgs` | `[]` | 追加の引数(`--use_gpu` など) |
-
-サービスはどちらも `DynamicUser` で動き、状態は `/var/lib/vvchanger-*` に置く。既定では localhost だけで待ち受ける。
+| `services.vvchanger.enable` | `false` | `vvc` を `environment.systemPackages` に入れる |
+| `services.vvchanger.package` | VOICEVOX CORE 付きの vvc | インストールするパッケージ |
 
 ## 9. テスト
 
-- `cargo test`: VAD、リサンプリング、WAV、設定ファイル、whisper の結果の整形、multipart、VOICEVOX のクエリ書き換え、VOICEVOX CORE のディレクトリ解決など。Nix のビルドでも実行される。
-- 結合テスト(手動): PipeWire の null sink を作り、その monitor を vvchanger の入力につなぎ、合成音声を `paplay` で流す。`VVCHANGER_DUMP_DIR` で whisper に送った音声を確認できる。
+- `cargo test`: VAD、リサンプリング、WAV、設定ファイル、whisper の結果の整形、VOICEVOX のクエリ書き換えとメタデータ解析、VOICEVOX CORE のディレクトリ解決など。Nix のビルドでも実行される。
+- `vvc --say` / `vvc --transcribe` で合成と認識を個別に確認できる。
+- 結合テスト(手動): PipeWire の null sink を作り、その monitor を vvc の入力につなぎ、合成音声を `paplay` で流す。`VVCHANGER_DUMP_DIR` で whisper に渡した音声を確認できる。
 
 ## 10. 今後の拡張候補
 
-- whisper.cpp の埋め込み(`whisper-rs`)で、whisper-server も不要にする
-- whisper のストリーミング認識(発話の途中から合成を始めて遅延を減らす)
+- GPU(CUDA / Vulkan)版の whisper を flake のパッケージとして用意する
+- 実行時に CPU を判定して SIMD の種類を選ぶ(今は x86-64-v3 固定)
+- sherpa-onnx などの逐次認識エンジンへの切り替え(話している途中から認識して遅延を減らす)
 - VOICEVOX のユーザー辞書の編集
 - 出力を物理デバイスと仮想マイクの両方へ同時に流す(モニター出力)
 - PipeWire ネイティブ(`pipewire-rs`)での入出力とノード名指定

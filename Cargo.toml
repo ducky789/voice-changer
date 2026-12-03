@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2024"
 description = "TUI voice changer: speech recognition (whisper.cpp) to VOICEVOX re-synthesis"
 license = "MIT"
+default-run = "vvc"
+
+[[bin]]
+name = "vvc"
+path = "src/main.rs"
 
 [dependencies]
 anyhow = "1.0.105"
@@ -19,4 +24,10 @@ ringbuf = "0.6.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 toml = "1.2.3"
-ureq = { version = "3.5.2", features = ["json"] }
+ureq = "3.5.2"
+whisper-rs = { version = "0.16.0", features = ["openmp"] }
+
+[features]
+# GPU inference for whisper (needs the CUDA toolkit at build time).
+cuda = ["whisper-rs/cuda"]
+vulkan = ["whisper-rs/vulkan"]

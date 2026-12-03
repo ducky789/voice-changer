@@ -29,33 +29,30 @@ struct Cli {
     /// Output device name (overrides the config file).
     #[arg(long)]
     output: Option<String>,
-    /// VOICEVOX engine URL.
+    /// whisper model name (e.g. small, large-v3-turbo-q5_0) or .bin path.
     #[arg(long)]
-    voicevox_url: Option<String>,
-    /// whisper-server URL.
-    #[arg(long)]
-    whisper_url: Option<String>,
+    whisper_model: Option<String>,
     /// VOICEVOX style id.
     #[arg(long)]
     style: Option<u32>,
     /// Start converting immediately.
     #[arg(long)]
     start: bool,
-    /// VOICEVOX backend: auto, embedded or http.
-    #[arg(long, value_enum)]
-    backend: Option<config::Backend>,
-    /// VOICEVOX CORE directory for the embedded backend.
+    /// VOICEVOX CORE directory.
     #[arg(long)]
     voicevox_core: Option<PathBuf>,
-    /// Open JTalk dictionary directory for the embedded backend.
+    /// Open JTalk dictionary directory.
     #[arg(long)]
     open_jtalk_dict: Option<PathBuf>,
     /// Synthesize TEXT with the configured voice and exit (no TUI).
     #[arg(long, value_name = "TEXT")]
     say: Option<String>,
-    /// With --say: write a WAV file instead of playing nothing.
+    /// With --say: write the result to a WAV file.
     #[arg(long, value_name = "PATH", requires = "say")]
     wav: Option<PathBuf>,
+    /// Transcribe a WAV file with whisper and exit (no TUI).
+    #[arg(long, value_name = "WAV", conflicts_with = "say")]
+    transcribe: Option<PathBuf>,
     /// Config file path.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -84,17 +81,11 @@ fn main() -> Result<()> {
     if cli.output.is_some() {
         config.output_device = cli.output;
     }
-    if let Some(url) = cli.voicevox_url {
-        config.voicevox_url = url;
-    }
-    if let Some(url) = cli.whisper_url {
-        config.whisper_url = url;
+    if let Some(m) = cli.whisper_model {
+        config.whisper_model = m;
     }
     if let Some(id) = cli.style {
         config.style_id = id;
-    }
-    if let Some(b) = cli.backend {
-        config.voicevox_backend = b;
     }
     if cli.voicevox_core.is_some() {
         config.voicevox_core_dir = cli.voicevox_core;
@@ -103,8 +94,14 @@ fn main() -> Result<()> {
         config.open_jtalk_dict = cli.open_jtalk_dict;
     }
 
+    // Route whisper.cpp / ggml logging away from the terminal.
+    whisper_rs::install_logging_hooks();
+
     if let Some(text) = cli.say {
         return say(&config, &text, cli.wav.as_deref());
+    }
+    if let Some(path) = cli.transcribe {
+        return transcribe(&config, &path);
     }
 
     silence_alsa_errors();
@@ -152,7 +149,7 @@ fn say(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<()>
         .unwrap_or_else(|| format!("style {}", config.style_id));
     eprintln!(
         "{}: {} voices, init {:.2?}",
-        engines::backend_label(config),
+        engines::voicevox_label(config),
         styles.len(),
         started.elapsed()
     );
@@ -167,6 +164,30 @@ fn say(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<()>
         std::fs::write(path, dsp::encode_wav_i16(&samples, RATE)?)?;
         eprintln!("wrote {}", path.display());
     }
+    Ok(())
+}
+
+/// Non-interactive recognition for testing whisper.
+fn transcribe(config: &Config, path: &std::path::Path) -> Result<()> {
+    let (samples, rate) = dsp::decode_wav_mono(&std::fs::read(path)?)?;
+    let samples = dsp::resample(&samples, rate, engines::WHISPER_SAMPLE_RATE);
+    let started = std::time::Instant::now();
+    let whisper = engines::whisper(config, &|msg| eprintln!("{msg}"))?;
+    let mut state = whisper.new_state()?;
+    eprintln!("{}: loaded in {:.2?}", whisper.label(), started.elapsed());
+    let started = std::time::Instant::now();
+    let text = engines::transcribe(
+        &mut state,
+        &samples,
+        &config.language,
+        config.whisper_threads,
+    )?;
+    eprintln!(
+        "{:.2}s of audio in {:.2?}",
+        samples.len() as f32 / engines::WHISPER_SAMPLE_RATE as f32,
+        started.elapsed()
+    );
+    println!("{text}");
     Ok(())
 }
 

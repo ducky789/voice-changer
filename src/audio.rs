@@ -15,7 +15,7 @@ use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
 use crate::config::Config;
 use crate::dsp::{self, Vad};
-use crate::engines::{self, Whisper};
+use crate::engines;
 
 /// How long the mic stays deaf after playback ends in half-duplex mode.
 const HALF_DUPLEX_TAIL: Duration = Duration::from_millis(300);
@@ -33,7 +33,8 @@ pub enum Event {
     Log(Level, String),
     Recognized(String),
     Spoken(String),
-    Engines { voicevox: bool, whisper: bool },
+    VoicevoxReady(bool),
+    WhisperReady(bool),
     Styles(Vec<crate::engines::Style>),
     StreamError(String),
 }
@@ -407,7 +408,7 @@ fn spawn_vad(
 
             if let Some(utterance) = vad.push_frame(&frame, &vad_cfg) {
                 meters.pending.fetch_add(1, Ordering::Relaxed);
-                let resampled = dsp::resample(&utterance, rate, Whisper::SAMPLE_RATE);
+                let resampled = dsp::resample(&utterance, rate, engines::WHISPER_SAMPLE_RATE);
                 if stt_tx.send(resampled).is_err() {
                     break;
                 }
@@ -428,19 +429,36 @@ fn spawn_stt(
     events: Sender<Event>,
 ) {
     thread::spawn(move || {
+        let mut state = None;
         for samples in rx {
-            let (url, language) = {
-                let c = cfg.lock().unwrap();
-                (c.whisper_url.clone(), c.language.clone())
-            };
+            let snapshot = cfg.lock().unwrap().clone();
             if let Some(dir) = std::env::var_os("VVCHANGER_DUMP_DIR") {
                 // Debug aid: keep the audio that is sent to whisper.
                 let name = format!("utterance-{}.wav", chrono::Local::now().format("%H%M%S%3f"));
-                if let Ok(wav) = dsp::encode_wav_i16(&samples, Whisper::SAMPLE_RATE) {
+                if let Ok(wav) = dsp::encode_wav_i16(&samples, engines::WHISPER_SAMPLE_RATE) {
                     let _ = std::fs::write(std::path::Path::new(&dir).join(name), wav);
                 }
             }
-            let result = Whisper::new(&url).transcribe(&samples, &language);
+            if state.is_none() {
+                let log = |msg: String| {
+                    let _ = events.send(Event::Log(Level::Info, msg));
+                };
+                state = engines::whisper(&snapshot, &log)
+                    .and_then(|w| w.new_state())
+                    .map_err(|e| {
+                        let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));
+                    })
+                    .ok();
+            }
+            let result = match state.as_mut() {
+                Some(st) => {
+                    engines::transcribe(st, &samples, &snapshot.language, snapshot.whisper_threads)
+                }
+                None => {
+                    meters.pending.fetch_sub(1, Ordering::Relaxed);
+                    continue;
+                }
+            };
             meters.pending.fetch_sub(1, Ordering::Relaxed);
             let text = match result {
                 Ok(t) => t,
@@ -449,7 +467,7 @@ fn spawn_stt(
                     continue;
                 }
             };
-            if cfg.lock().unwrap().is_ignored(&text) {
+            if snapshot.is_ignored(&text) {
                 continue;
             }
             let _ = events.send(Event::Recognized(text.clone()));
@@ -513,58 +531,40 @@ fn spawn_tts(
     });
 }
 
-/// Periodically checks both engines and fetches the style list once
-/// VOICEVOX becomes reachable. Runs for the whole program lifetime.
-pub fn spawn_health(cfg: Arc<Mutex<Config>>, events: Sender<Event>, refresh: Arc<AtomicBool>) {
+/// Loads VOICEVOX CORE (and lists its voices) in the background.
+pub fn spawn_voicevox_init(cfg: Arc<Mutex<Config>>, events: Sender<Event>) {
     thread::spawn(move || {
-        let mut had_styles = false;
-        let mut embedded_reported = false;
-        loop {
-            let snapshot = cfg.lock().unwrap().clone();
-            let embedded = match snapshot.embedded_core() {
-                Ok(paths) => paths.is_some(),
-                Err(e) => {
-                    if !embedded_reported {
-                        let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));
-                        embedded_reported = true;
-                    }
-                    true
-                }
-            };
-            let wants_refresh = refresh.swap(false, Ordering::SeqCst);
-            let mut voicevox = embedded || engines::ping(&snapshot.voicevox_url, "version");
-            if voicevox && (!had_styles || wants_refresh) {
-                // For the embedded backend this initializes VOICEVOX CORE.
-                match engines::styles(&snapshot) {
-                    Ok(styles) => {
-                        if !had_styles {
-                            let label = engines::backend_label(&snapshot);
-                            let _ =
-                                events.send(Event::Log(Level::Info, format!("音声合成: {label}")));
-                        }
-                        had_styles = true;
-                        let _ = events.send(Event::Styles(styles));
-                    }
-                    Err(e) => {
-                        if !(embedded && embedded_reported) {
-                            let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));
-                        }
-                        embedded_reported |= embedded;
-                    }
-                }
+        let snapshot = cfg.lock().unwrap().clone();
+        match engines::styles(&snapshot) {
+            Ok(styles) => {
+                let label = engines::voicevox_label(&snapshot);
+                let _ = events.send(Event::Log(Level::Info, format!("音声合成: {label}")));
+                let _ = events.send(Event::Styles(styles));
+                let _ = events.send(Event::VoicevoxReady(true));
             }
-            if embedded {
-                voicevox = had_styles;
+            Err(e) => {
+                let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));
+                let _ = events.send(Event::VoicevoxReady(false));
             }
-            let whisper = engines::ping(&snapshot.whisper_url, "");
-            if events.send(Event::Engines { voicevox, whisper }).is_err() {
-                break;
+        }
+    });
+}
+
+/// Loads (and if needed downloads) the whisper model in the background.
+pub fn spawn_whisper_init(cfg: Arc<Mutex<Config>>, events: Sender<Event>) {
+    thread::spawn(move || {
+        let snapshot = cfg.lock().unwrap().clone();
+        let log = |msg: String| {
+            let _ = events.send(Event::Log(Level::Info, msg));
+        };
+        match engines::whisper(&snapshot, &log) {
+            Ok(w) => {
+                log(format!("音声認識: {}", w.label()));
+                let _ = events.send(Event::WhisperReady(true));
             }
-            for _ in 0..30 {
-                thread::sleep(Duration::from_millis(100));
-                if refresh.load(Ordering::SeqCst) {
-                    break;
-                }
+            Err(e) => {
+                let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));
+                let _ = events.send(Event::WhisperReady(false));
             }
         }
     });

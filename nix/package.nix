@@ -1,7 +1,11 @@
+# vvc without VOICEVOX CORE. VOICEVOX CORE is loaded at runtime from
+# $VVCHANGER_VOICEVOX_CORE (see full.nix); whisper.cpp is compiled in.
 {
   lib,
+  stdenv,
   rustPlatform,
   pkg-config,
+  cmake,
   alsa-lib,
 }:
 
@@ -23,13 +27,22 @@ rustPlatform.buildRustPackage {
 
   cargoLock.lockFile = ../Cargo.lock;
 
-  nativeBuildInputs = [ pkg-config ];
+  nativeBuildInputs = [
+    pkg-config
+    cmake
+    rustPlatform.bindgenHook
+  ];
   buildInputs = [ alsa-lib ];
 
+  # cmake is only used by the whisper.cpp build script, not for this package.
+  dontUseCmakeConfigure = true;
+
+  env = lib.optionalAttrs stdenv.hostPlatform.isx86_64 (import ./ggml-flags.nix);
+
   meta = {
-    description = "TUI voice changer: speech recognition (whisper.cpp) to VOICEVOX re-synthesis";
+    description = "TUI voice changer: whisper.cpp speech recognition to VOICEVOX re-synthesis";
     license = lib.licenses.mit;
-    mainProgram = "vvchanger";
+    mainProgram = "vvc";
     platforms = lib.platforms.linux;
   };
 }

@@ -1,5 +1,5 @@
 {
-  description = "vvchanger: TUI voice changer (whisper.cpp speech recognition -> VOICEVOX re-synthesis)";
+  description = "vvc: TUI voice changer (whisper.cpp speech recognition -> VOICEVOX re-synthesis)";
 
   inputs.nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
 
@@ -17,7 +17,6 @@
         "voicevox-core"
         "voicevox-models"
         "voicevox-onnxruntime"
-        "voicevox-engine"
       ];
       allowUnfreePredicate = pkg: builtins.elem (lib.getName pkg) unfree;
 
@@ -33,35 +32,28 @@
           )
         );
 
+      # Nix's compiler wrapper drops -march=native, so ggml would be built
+      # without SIMD. Target x86-64-v3 (AVX2/FMA, Haswell and later) instead.
+      ggmlEnv =
+        pkgs: nixpkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isx86_64 (import ./nix/ggml-flags.nix);
+
       mkPackages = pkgs: rec {
         vvchanger = pkgs.callPackage ./nix/package.nix { };
         open-jtalk-dict = pkgs.callPackage ./nix/open-jtalk-dict.nix { };
         vvchanger-full = pkgs.callPackage ./nix/full.nix { inherit vvchanger open-jtalk-dict; };
-        whisper = pkgs.callPackage ./nix/whisper-server.nix { };
         default = vvchanger-full;
       };
     in
     {
       packages = forAllSystems mkPackages;
 
-      apps = forAllSystems (
-        pkgs:
-        let
-          p = self.packages.${pkgs.stdenv.hostPlatform.system};
-        in
-        {
-          default = {
-            type = "app";
-            program = lib.getExe p.vvchanger-full;
-            meta.description = "Run vvchanger with embedded VOICEVOX CORE";
-          };
-          whisper = {
-            type = "app";
-            program = lib.getExe p.whisper;
-            meta.description = "Run whisper-server (downloads the model on first start)";
-          };
-        }
-      );
+      apps = forAllSystems (pkgs: {
+        default = {
+          type = "app";
+          program = lib.getExe self.packages.${pkgs.stdenv.hostPlatform.system}.vvchanger-full;
+          meta.description = "Run vvc";
+        };
+      });
 
       devShells = forAllSystems (pkgs: {
         default = pkgs.mkShell {
@@ -73,7 +65,10 @@
             rust-analyzer
             pkg-config
             alsa-lib
+            cmake
+            rustPlatform.bindgenHook
           ];
+          env = ggmlEnv pkgs;
           VVCHANGER_VOICEVOX_CORE = "${pkgs.voicevox-core.wrapped}";
           VVCHANGER_OPEN_JTALK_DICT = "${self.packages.${pkgs.stdenv.hostPlatform.system}.open-jtalk-dict}";
         };

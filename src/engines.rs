@@ -1,38 +1,22 @@
-//! HTTP clients for whisper-server (speech recognition) and VOICEVOX (synthesis).
+//! Speech recognition (whisper.cpp via whisper-rs) and speech synthesis
+//! (VOICEVOX CORE), both running inside this process.
 
-use std::time::Duration;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, anyhow};
 use serde::Deserialize;
 use serde_json::Value;
+use whisper_rs::{
+    FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+};
 
 use crate::config::{Config, VoiceParams};
-use crate::dsp;
 
-const BODY_LIMIT: u64 = 64 * 1024 * 1024;
-
-fn agent(timeout: Duration) -> ureq::Agent {
-    ureq::Agent::config_builder()
-        .timeout_global(Some(timeout))
-        .build()
-        .into()
-}
-
-fn join(base: &str, path: &str) -> String {
-    format!(
-        "{}/{}",
-        base.trim_end_matches('/'),
-        path.trim_start_matches('/')
-    )
-}
-
-/// Returns true when the server answers an HTTP request at `path`.
-pub fn ping(base: &str, path: &str) -> bool {
-    agent(Duration::from_secs(2))
-        .get(join(base, path))
-        .call()
-        .is_ok()
-}
+// ---------------------------------------------------------------------------
+// VOICEVOX
+// ---------------------------------------------------------------------------
 
 /// A selectable VOICEVOX voice (speaker + style).
 #[derive(Debug, Clone, PartialEq)]
@@ -49,7 +33,7 @@ impl Style {
 }
 
 #[derive(Deserialize)]
-pub(crate) struct SpeakerJson {
+struct SpeakerJson {
     name: String,
     styles: Vec<StyleJson>,
 }
@@ -62,74 +46,12 @@ struct StyleJson {
     kind: Option<String>,
 }
 
-pub struct Voicevox {
-    base: String,
-    agent: ureq::Agent,
-}
-
-impl Voicevox {
-    pub fn new(base: &str) -> Self {
-        Self {
-            base: base.to_string(),
-            agent: agent(Duration::from_secs(60)),
-        }
-    }
-
-    pub fn styles(&self) -> Result<Vec<Style>> {
-        let speakers: Vec<SpeakerJson> = self
-            .agent
-            .get(join(&self.base, "speakers"))
-            .call()
-            .context("VOICEVOX /speakers failed")?
-            .body_mut()
-            .read_json()?;
-        Ok(parse_styles(speakers))
-    }
-
-    /// Synthesizes `text` and returns mono samples at `sample_rate`.
-    pub fn synthesize(
-        &self,
-        text: &str,
-        style_id: u32,
-        voice: &VoiceParams,
-        sample_rate: u32,
-    ) -> Result<Vec<f32>> {
-        let speaker = style_id.to_string();
-        let mut query: Value = self
-            .agent
-            .post(join(&self.base, "audio_query"))
-            .query("text", text)
-            .query("speaker", &speaker)
-            .send_empty()
-            .context("VOICEVOX /audio_query failed")?
-            .body_mut()
-            .read_json()?;
-        apply_voice(&mut query, voice, sample_rate)?;
-        let wav = self
-            .agent
-            .post(join(&self.base, "synthesis"))
-            .query("speaker", &speaker)
-            .header("Content-Type", "application/json")
-            .send(serde_json::to_vec(&query)?)
-            .context("VOICEVOX /synthesis failed")?
-            .body_mut()
-            .with_config()
-            .limit(BODY_LIMIT)
-            .read_to_vec()?;
-        let (samples, rate) = dsp::decode_wav_mono(&wav)?;
-        Ok(dsp::resample(&samples, rate, sample_rate))
-    }
-}
-
-/// Parses a speaker metadata list (VOICEVOX `/speakers` or a model's metas).
+/// Parses VOICEVOX speaker metadata (a voice model's metas JSON) and keeps
+/// the talk styles.
 pub fn styles_from_json(json: &str) -> Result<Vec<Style>> {
-    Ok(parse_styles(
-        serde_json::from_str(json).context("invalid speaker metadata")?,
-    ))
-}
-
-fn parse_styles(speakers: Vec<SpeakerJson>) -> Vec<Style> {
-    speakers
+    let speakers: Vec<SpeakerJson> =
+        serde_json::from_str(json).context("invalid speaker metadata")?;
+    Ok(speakers
         .into_iter()
         .flat_map(|sp| {
             let name = sp.name;
@@ -142,13 +64,14 @@ fn parse_styles(speakers: Vec<SpeakerJson>) -> Vec<Style> {
                     style: s.name,
                 })
         })
-        .collect()
+        .collect())
 }
 
+/// Overrides the user adjustable fields of an audio query.
 pub(crate) fn apply_voice(query: &mut Value, voice: &VoiceParams, sample_rate: u32) -> Result<()> {
     let obj = query
         .as_object_mut()
-        .ok_or_else(|| anyhow!("audio_query did not return an object"))?;
+        .ok_or_else(|| anyhow!("audio query is not a JSON object"))?;
     obj.insert("speedScale".into(), voice.speed_scale.into());
     obj.insert("pitchScale".into(), voice.pitch_scale.into());
     obj.insert("intonationScale".into(), voice.intonation_scale.into());
@@ -158,124 +81,190 @@ pub(crate) fn apply_voice(query: &mut Value, voice: &VoiceParams, sample_rate: u
     Ok(())
 }
 
-/// Synthesizes with the backend selected in the config (embedded VOICEVOX
-/// CORE or the VOICEVOX engine over HTTP).
+fn core(cfg: &Config) -> Result<&'static crate::vvcore::Core> {
+    crate::vvcore::global(&cfg.core_paths()?, cfg.voicevox_cpu_threads)
+}
+
+/// Synthesizes `text` and returns mono samples at `sample_rate`.
 pub fn synthesize(cfg: &Config, text: &str, style_id: u32, sample_rate: u32) -> Result<Vec<f32>> {
-    match cfg.embedded_core()? {
-        Some(paths) => crate::vvcore::global(&paths, cfg.voicevox_cpu_threads)?.synthesize(
-            text,
-            style_id,
-            &cfg.voice,
-            sample_rate,
-        ),
-        None => {
-            Voicevox::new(&cfg.voicevox_url).synthesize(text, style_id, &cfg.voice, sample_rate)
-        }
-    }
+    core(cfg)?.synthesize(text, style_id, &cfg.voice, sample_rate)
 }
 
-/// Lists the voices of the selected backend. For the embedded backend this
-/// also initializes VOICEVOX CORE, which takes a few seconds.
+/// Lists the voices. The first call initializes VOICEVOX CORE.
 pub fn styles(cfg: &Config) -> Result<Vec<Style>> {
-    match cfg.embedded_core()? {
-        Some(paths) => Ok(crate::vvcore::global(&paths, cfg.voicevox_cpu_threads)?.styles()),
-        None => Voicevox::new(&cfg.voicevox_url).styles(),
+    Ok(core(cfg)?.styles())
+}
+
+/// Human readable name of the synthesis engine.
+pub fn voicevox_label(cfg: &Config) -> String {
+    match core(cfg) {
+        // The nixpkgs build reports 0.0.0.
+        Ok(c) if c.version != "0.0.0" => format!("VOICEVOX CORE {}", c.version),
+        Ok(_) => "VOICEVOX CORE".into(),
+        Err(_) => "VOICEVOX CORE (not loaded)".into(),
     }
 }
 
-/// Human readable name of the active synthesis backend.
-pub fn backend_label(cfg: &Config) -> String {
-    match cfg.embedded_core() {
-        Ok(Some(paths)) => match crate::vvcore::global(&paths, cfg.voicevox_cpu_threads) {
-            // The nixpkgs build reports 0.0.0.
-            Ok(core) if core.version != "0.0.0" => {
-                format!("VOICEVOX CORE {} (embedded)", core.version)
-            }
-            Ok(_) => "VOICEVOX CORE (embedded)".into(),
-            Err(_) => "VOICEVOX CORE (embedded, failed to load)".into(),
-        },
-        Ok(None) => format!("VOICEVOX engine {}", cfg.voicevox_url),
-        Err(_) => "VOICEVOX CORE (misconfigured)".into(),
-    }
-}
+// ---------------------------------------------------------------------------
+// whisper
+// ---------------------------------------------------------------------------
+
+pub const WHISPER_SAMPLE_RATE: u32 = 16000;
 
 pub struct Whisper {
-    base: String,
-    agent: ureq::Agent,
+    ctx: WhisperContext,
+    pub model_path: PathBuf,
 }
 
-#[derive(Deserialize)]
-struct WhisperJson {
-    text: String,
+/// Only a successfully loaded model is cached, so a failed download can be
+/// retried.
+static WHISPER: Mutex<Option<Arc<Whisper>>> = Mutex::new(None);
+
+/// Returns the loaded whisper model, downloading it first when it is given
+/// by name and not cached yet. `progress` receives status messages.
+pub fn whisper(cfg: &Config, progress: &dyn Fn(String)) -> Result<Arc<Whisper>> {
+    let mut slot = WHISPER.lock().unwrap();
+    if let Some(w) = slot.as_ref() {
+        return Ok(w.clone());
+    }
+    let (path, url) = cfg.whisper_model_location();
+    if !path.exists() {
+        let url = url.ok_or_else(|| anyhow!("whisper model not found: {}", path.display()))?;
+        download(&url, &path, progress).with_context(|| format!("failed to download {url}"))?;
+    }
+    progress(format!(
+        "whisper モデルを読み込んでいます: {}",
+        path.display()
+    ));
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| anyhow!("non UTF-8 model path"))?;
+    let ctx = WhisperContext::new_with_params(path_str, WhisperContextParameters::default())
+        .map_err(|e| anyhow!("failed to load whisper model {}: {e}", path.display()))?;
+    let w = Arc::new(Whisper {
+        ctx,
+        model_path: path,
+    });
+    *slot = Some(w.clone());
+    Ok(w)
 }
 
 impl Whisper {
-    pub const SAMPLE_RATE: u32 = 16000;
+    pub fn new_state(&self) -> Result<WhisperState> {
+        self.ctx
+            .create_state()
+            .map_err(|e| anyhow!("failed to create whisper state: {e}"))
+    }
 
-    pub fn new(base: &str) -> Self {
-        Self {
-            base: base.to_string(),
-            agent: agent(Duration::from_secs(120)),
+    pub fn label(&self) -> String {
+        let name = self
+            .model_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        format!("whisper.cpp ({name})")
+    }
+}
+
+/// Transcribes 16 kHz mono samples.
+pub fn transcribe(
+    state: &mut WhisperState,
+    samples_16k: &[f32],
+    language: &str,
+    threads: u16,
+) -> Result<String> {
+    let threads = match threads {
+        0 => std::thread::available_parallelism().map_or(4, |n| n.get().min(8)),
+        n => n as usize,
+    };
+    let mut params = FullParams::new(SamplingStrategy::Greedy { best_of: 1 });
+    params.set_language(Some(language));
+    params.set_n_threads(threads as i32);
+    params.set_temperature(0.0);
+    // Utterances are independent; carrying context over invites repeats.
+    params.set_no_context(true);
+    params.set_suppress_blank(true);
+    params.set_print_special(false);
+    params.set_print_progress(false);
+    params.set_print_realtime(false);
+    params.set_print_timestamps(false);
+
+    // whisper needs at least ~1 s of audio; pad short utterances with silence.
+    let min_len = WHISPER_SAMPLE_RATE as usize * 11 / 10;
+    let padded;
+    let input = if samples_16k.len() < min_len {
+        padded = {
+            let mut v = samples_16k.to_vec();
+            v.resize(min_len, 0.0);
+            v
+        };
+        &padded[..]
+    } else {
+        samples_16k
+    };
+
+    state
+        .full(params, input)
+        .map_err(|e| anyhow!("whisper inference failed: {e}"))?;
+    let text: String = state
+        .as_iter()
+        .map(|seg| seg.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(clean_transcript(&text))
+}
+
+fn download(url: &str, dest: &Path, progress: &dyn Fn(String)) -> Result<()> {
+    if let Some(dir) = dest.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    progress(format!("whisper モデルをダウンロードしています: {url}"));
+    // A connect timeout makes ureq fall back to the next address (e.g. IPv4
+    // when IPv6 is unroutable) instead of hanging on the first one.
+    let agent: ureq::Agent = ureq::Agent::config_builder()
+        .timeout_connect(Some(std::time::Duration::from_secs(20)))
+        .timeout_recv_response(Some(std::time::Duration::from_secs(60)))
+        .build()
+        .into();
+    let resp = agent.get(url).call()?;
+    let total: Option<u64> = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse().ok());
+    let mut reader = resp.into_body().into_reader();
+    let part = dest.with_extension("bin.part");
+    let mut file = std::fs::File::create(&part)?;
+    let mut buf = vec![0u8; 1 << 16];
+    let (mut done, mut next_report) = (0u64, 0u64);
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        file.write_all(&buf[..n])?;
+        done += n as u64;
+        if done >= next_report {
+            next_report = done + 50 * 1024 * 1024;
+            let mb = done / (1024 * 1024);
+            progress(match total {
+                Some(t) => format!("ダウンロード中 {mb} / {} MB", t / (1024 * 1024)),
+                None => format!("ダウンロード中 {mb} MB"),
+            });
         }
     }
-
-    /// Transcribes 16 kHz mono samples.
-    pub fn transcribe(&self, samples_16k: &[f32], language: &str) -> Result<String> {
-        let wav = dsp::encode_wav_i16(samples_16k, Self::SAMPLE_RATE)?;
-        let boundary = format!(
-            "vvchanger{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
-        );
-        let body = multipart(
-            &boundary,
-            &[
-                ("response_format", "json"),
-                ("language", language),
-                ("temperature", "0.0"),
-            ],
-            ("file", "audio.wav", "audio/wav", &wav),
-        );
-        let resp: WhisperJson = self
-            .agent
-            .post(join(&self.base, "inference"))
-            .header(
-                "Content-Type",
-                &format!("multipart/form-data; boundary={boundary}"),
-            )
-            .send(body)
-            .context("whisper /inference failed")?
-            .body_mut()
-            .read_json()?;
-        Ok(clean_transcript(&resp.text))
+    file.sync_all()?;
+    if total.is_some_and(|t| t != done) {
+        let _ = std::fs::remove_file(&part);
+        anyhow::bail!("download truncated ({done} bytes)");
     }
+    std::fs::rename(&part, dest)?;
+    progress(format!("ダウンロード完了: {}", dest.display()));
+    Ok(())
 }
 
-fn multipart(boundary: &str, fields: &[(&str, &str)], file: (&str, &str, &str, &[u8])) -> Vec<u8> {
-    let mut body = Vec::with_capacity(file.3.len() + 512);
-    for (name, value) in fields {
-        body.extend_from_slice(
-            format!(
-                "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"\r\n\r\n{value}\r\n"
-            )
-            .as_bytes(),
-        );
-    }
-    let (name, filename, mime, data) = file;
-    body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"{filename}\"\r\nContent-Type: {mime}\r\n\r\n"
-        )
-        .as_bytes(),
-    );
-    body.extend_from_slice(data);
-    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-    body
-}
-
-/// Joins whisper's line-split segments, drops non-speech annotations such
-/// as `(音楽)` or `[BLANK_AUDIO]`, and trims whitespace.
+/// Joins whisper's segments, drops non-speech annotations such as `(音楽)`
+/// or `[BLANK_AUDIO]`, and trims whitespace.
 fn clean_transcript(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut depth = 0usize;
@@ -303,8 +292,7 @@ mod tests {
         let json = r#"[{"name":"ずんだもん","speaker_uuid":"x","styles":[
             {"name":"ノーマル","id":3,"type":"talk"},
             {"name":"ハミング","id":3001,"type":"frame_decode"}]}]"#;
-        let speakers: Vec<SpeakerJson> = serde_json::from_str(json).unwrap();
-        let styles = parse_styles(speakers);
+        let styles = styles_from_json(json).unwrap();
         assert_eq!(styles.len(), 1);
         assert_eq!(styles[0].label(), "ずんだもん / ノーマル");
         assert_eq!(styles[0].id, 3);
@@ -325,28 +313,12 @@ mod tests {
     }
 
     #[test]
-    fn transcript_is_joined() {
+    fn transcript_is_cleaned() {
         assert_eq!(
             clean_transcript(" 今日は\n いい天気 \n\n"),
             "今日は いい天気"
         );
         assert_eq!(clean_transcript("(音楽)"), "");
         assert_eq!(clean_transcript("[BLANK_AUDIO]\nはい（笑）"), "はい");
-    }
-
-    #[test]
-    fn multipart_layout() {
-        let body = multipart(
-            "B",
-            &[("language", "ja")],
-            ("file", "a.wav", "audio/wav", b"RIFF"),
-        );
-        let s = String::from_utf8(body).unwrap();
-        assert!(
-            s.starts_with("--B\r\nContent-Disposition: form-data; name=\"language\"\r\n\r\nja\r\n")
-        );
-        assert!(
-            s.contains("filename=\"a.wav\"\r\nContent-Type: audio/wav\r\n\r\nRIFF\r\n--B--\r\n")
-        );
     }
 }

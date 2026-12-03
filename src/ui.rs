@@ -101,10 +101,10 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
         .pending
         .load(std::sync::atomic::Ordering::Relaxed);
     let mut spans = vec![
-        Span::styled(" vvchanger ", Style::new().bold()),
+        Span::styled(" vvc ", Style::new().bold()),
         state,
-        engine("VOICEVOX", app.engines.map(|e| e.0)),
-        engine("whisper", app.engines.map(|e| e.1)),
+        engine("VOICEVOX", app.voicevox_ok),
+        engine("whisper", app.whisper_ok),
         Span::raw(format!(" ボイス: {} ", app.style_label())),
     ];
     if app.muted.load(std::sync::atomic::Ordering::Relaxed) {
@@ -174,7 +174,11 @@ fn draw_devices(
 fn draw_voices(f: &mut Frame, app: &App, area: Rect, style_id: u32) {
     let focused = app.focus == Focus::Voice;
     if app.styles.is_empty() {
-        let msg = Paragraph::new("VOICEVOX エンジンからボイス一覧を取得中…\n(r で再読み込み)")
+        let text = match app.voicevox_ok {
+            Some(false) => "VOICEVOX CORE を読み込めませんでした。ログを確認してください",
+            _ => "VOICEVOX CORE を読み込んでいます…",
+        };
+        let msg = Paragraph::new(text)
             .wrap(Wrap { trim: true })
             .dark_gray()
             .block(block("ボイス", focused));
@@ -340,7 +344,7 @@ fn draw_help(f: &mut Frame) {
         Line::from("i / /        文字入力モード (Enter で読み上げ)"),
         Line::from("x            再生中止 (キューも空にする)"),
         Line::from("m            ミュート (認識のみ)"),
-        Line::from("r            デバイスとボイスを読み直す"),
+        Line::from("r            デバイス一覧を読み直す (失敗した whisper の読み込みも再試行)"),
         Line::from("s            設定を保存"),
         Line::from("q / Ctrl+C   終了 (設定は自動保存)"),
         Line::from(""),
