@@ -16,7 +16,13 @@ let
     }
   );
   open-jtalk-dict = pkgs.callPackage ./open-jtalk-dict.nix { };
-  vvchanger-full = pkgs.callPackage ./full.nix { inherit vvchanger open-jtalk-dict; };
+  llama-cpp =
+    {
+      cuda = pkgs.llama-cpp-cuda;
+      vulkan = pkgs.llama-cpp-vulkan;
+    }
+    .${cfg.acceleration} or pkgs.llama-cpp;
+  vvchanger-full = pkgs.callPackage ./full.nix { inherit vvchanger open-jtalk-dict llama-cpp; };
 in
 {
   options.services.vvchanger = {

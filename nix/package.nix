@@ -1,5 +1,6 @@
-# vvc without VOICEVOX CORE. VOICEVOX CORE is loaded at runtime from
-# $VVCHANGER_VOICEVOX_CORE (see full.nix); whisper.cpp is compiled in.
+# vvc without VOICEVOX CORE and llama.cpp. Both are loaded at runtime from
+# $VVCHANGER_VOICEVOX_CORE / $VVCHANGER_LLAMA_CPP (see full.nix); whisper.cpp
+# is compiled in. Only llama.cpp's header is needed at build time.
 #
 # acceleration: null (CPU), "cuda" (NVIDIA) or "vulkan" (any Vulkan GPU).
 {
@@ -9,6 +10,7 @@
   pkg-config,
   cmake,
   alsa-lib,
+  llama-cpp,
   autoAddDriverRunpath,
   cudaPackages,
   shaderc,
@@ -41,6 +43,7 @@ rustPlatform.buildRustPackage {
     fileset = lib.fileset.unions [
       ../Cargo.toml
       ../Cargo.lock
+      ../build.rs
       ../src
     ];
   };
@@ -87,8 +90,11 @@ rustPlatform.buildRustPackage {
     fi
   '';
 
-  env =
-    lib.optionalAttrs stdenv.hostPlatform.isx86_64 (import ./ggml-flags.nix)
+  env = {
+    # build.rs generates the llama.cpp struct layouts from this header.
+    VVCHANGER_LLAMA_INCLUDE = "${lib.getDev llama-cpp}/include";
+  }
+  // lib.optionalAttrs stdenv.hostPlatform.isx86_64 (import ./ggml-flags.nix)
     // lib.optionalAttrs cuda {
       CMAKE_CUDA_ARCHITECTURES = cudaArchitectures;
       # whisper-rs-sys links libcuda; use the stub at build time; the real

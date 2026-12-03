@@ -27,6 +27,10 @@ toml = "1.2.3"
 ureq = "3.5.2"
 whisper-rs = { version = "0.16.0", features = ["openmp"] }
 
+[build-dependencies]
+# Generates the llama.cpp struct definitions (see build.rs).
+bindgen = "0.72.1"
+
 [features]
 # GPU inference for whisper (needs the CUDA toolkit at build time).
 cuda = ["whisper-rs/cuda"]

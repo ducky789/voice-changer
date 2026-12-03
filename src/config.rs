@@ -59,6 +59,113 @@ pub const DEFAULT_WHISPER_MODEL: &str = if cfg!(any(feature = "cuda", feature = 
 
 pub const ENV_CORE_DIR: &str = "VVCHANGER_VOICEVOX_CORE";
 pub const ENV_DICT_DIR: &str = "VVCHANGER_OPEN_JTALK_DICT";
+pub const ENV_LLAMA_DIR: &str = "VVCHANGER_LLAMA_CPP";
+
+/// Default translation model: Google TranslateGemma 4B (55 languages, any
+/// direction), 4-bit.
+pub const DEFAULT_TRANSLATE_MODEL: &str = "translategemma-4b-it-q4_k_m";
+
+/// Machine translation with a local LLM (llama.cpp).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct TranslateConfig {
+    /// Translate the user's own speech into `target` and speak it with the
+    /// foreign-language voice.
+    pub enabled: bool,
+    /// Target language of the user's speech (whisper language code).
+    pub target: String,
+    /// GGUF model: a known name (`translategemma-4b-it-q4_k_m`,
+    /// `lfm2-350m-enjp-mt-q5_k_m`), `hf:<owner>/<repo>/<file>.gguf`, or a
+    /// path to a `.gguf` file.
+    pub model: String,
+    /// llama.cpp installation directory (`lib/libllama.so`); falls back to
+    /// the `VVCHANGER_LLAMA_CPP` environment variable.
+    pub llama_cpp_dir: Option<PathBuf>,
+    /// Layers offloaded to the GPU when llama.cpp has a GPU backend.
+    pub gpu_layers: i32,
+    /// CPU threads; 0 = automatic.
+    pub threads: u16,
+}
+
+impl Default for TranslateConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target: "en".into(),
+            model: DEFAULT_TRANSLATE_MODEL.into(),
+            llama_cpp_dir: None,
+            gpu_layers: 99,
+            threads: 0,
+        }
+    }
+}
+
+impl TranslateConfig {
+    /// Where the model lives, and the URL to fetch it from when it is given
+    /// by name.
+    pub fn model_location(&self) -> Result<(PathBuf, Option<String>)> {
+        let m = self.model.trim();
+        if let Some(spec) = m.strip_prefix("hf:") {
+            let mut parts = spec.splitn(3, '/');
+            let (Some(owner), Some(repo), Some(file)) = (parts.next(), parts.next(), parts.next())
+            else {
+                anyhow::bail!("expected hf:<owner>/<repo>/<file>.gguf, got {m}");
+            };
+            let name = file.rsplit('/').next().unwrap_or(file);
+            return Ok((
+                models_dir().join(name),
+                Some(format!(
+                    "https://huggingface.co/{owner}/{repo}/resolve/main/{file}"
+                )),
+            ));
+        }
+        if m.contains('/') || m.ends_with(".gguf") {
+            return Ok((PathBuf::from(m), None));
+        }
+        let url = gguf_model_url(m).ok_or_else(|| {
+            anyhow::anyhow!(
+                "unknown translation model {m}: use a .gguf path or hf:<owner>/<repo>/<file>.gguf"
+            )
+        })?;
+        Ok((models_dir().join(format!("{m}.gguf")), Some(url)))
+    }
+}
+
+/// Download URL of a translation model given by name: `<model>-<quant>`
+/// with a quantization such as `q4_k_m`, `q8_0` or `f16`.
+fn gguf_model_url(name: &str) -> Option<String> {
+    let (base, quant) = name.rsplit_once('-')?;
+    if !(quant.starts_with('q') || quant == "f16" || quant == "bf16") {
+        return None;
+    }
+    // Quantized files are named with upper case (Q4_K_M), float ones not.
+    let q = if quant.starts_with('q') {
+        quant.to_ascii_uppercase()
+    } else {
+        quant.to_string()
+    };
+    if base.starts_with("translategemma-") {
+        return Some(format!(
+            "https://huggingface.co/mradermacher/{base}-GGUF/resolve/main/{base}.{q}.gguf"
+        ));
+    }
+    if base.starts_with("lfm2-") {
+        let base = base.to_ascii_uppercase();
+        let q = q.to_ascii_uppercase();
+        return Some(format!(
+            "https://huggingface.co/LiquidAI/{base}-GGUF/resolve/main/{base}-{q}.gguf"
+        ));
+    }
+    None
+}
+
+/// Cache directory of downloaded models.
+pub fn models_dir() -> PathBuf {
+    dirs::cache_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("vvchanger")
+        .join("models")
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
@@ -94,6 +201,7 @@ pub struct Config {
     pub ignore_phrases: Vec<String>,
     pub voice: VoiceParams,
     pub vad: VadConfig,
+    pub translate: TranslateConfig,
 }
 
 impl Default for Config {
@@ -119,6 +227,7 @@ impl Default for Config {
             ],
             voice: VoiceParams::default(),
             vad: VadConfig::default(),
+            translate: TranslateConfig::default(),
         }
     }
 }
@@ -182,12 +291,24 @@ impl Config {
             return (PathBuf::from(m), None);
         }
         let file = format!("ggml-{m}.bin");
-        let dir = dirs::cache_dir()
-            .unwrap_or_else(std::env::temp_dir)
-            .join("vvchanger")
-            .join("models");
-        let url = whisper_model_url(m);
-        (dir.join(file), Some(url))
+        (models_dir().join(file), Some(whisper_model_url(m)))
+    }
+
+    /// The llama.cpp installation used for translation.
+    pub fn llama_cpp_dir(&self) -> Result<PathBuf> {
+        self.translate
+            .llama_cpp_dir
+            .clone()
+            .or_else(|| {
+                std::env::var_os(ENV_LLAMA_DIR)
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "llama.cpp not configured: set translate.llama_cpp_dir or ${ENV_LLAMA_DIR}"
+                )
+            })
     }
 
     /// True when `text` should be discarded as a known whisper hallucination.
@@ -282,6 +403,40 @@ mod tests {
         let (path, url) = Config::default().whisper_model_location();
         assert!(path.ends_with(format!("ggml-{DEFAULT_WHISPER_MODEL}.bin")));
         assert!(url.is_some());
+    }
+
+    #[test]
+    fn translate_model_location() {
+        let mut t = TranslateConfig::default();
+        let (path, url) = t.model_location().unwrap();
+        assert!(path.ends_with("vvchanger/models/translategemma-4b-it-q4_k_m.gguf"));
+        assert_eq!(
+            url.as_deref(),
+            Some(
+                "https://huggingface.co/mradermacher/translategemma-4b-it-GGUF/resolve/main/translategemma-4b-it.Q4_K_M.gguf"
+            )
+        );
+        t.model = "lfm2-350m-enjp-mt-q5_k_m".into();
+        assert_eq!(
+            t.model_location().unwrap().1.as_deref(),
+            Some(
+                "https://huggingface.co/LiquidAI/LFM2-350M-ENJP-MT-GGUF/resolve/main/LFM2-350M-ENJP-MT-Q5_K_M.gguf"
+            )
+        );
+        t.model = "hf:someone/repo/sub/model.Q8_0.gguf".into();
+        let (path, url) = t.model_location().unwrap();
+        assert!(path.ends_with("vvchanger/models/model.Q8_0.gguf"));
+        assert_eq!(
+            url.as_deref(),
+            Some("https://huggingface.co/someone/repo/resolve/main/sub/model.Q8_0.gguf")
+        );
+        t.model = "/m/x.gguf".into();
+        assert_eq!(
+            t.model_location().unwrap(),
+            (PathBuf::from("/m/x.gguf"), None)
+        );
+        t.model = "unknown-model".into();
+        assert!(t.model_location().is_err());
     }
 
     #[test]

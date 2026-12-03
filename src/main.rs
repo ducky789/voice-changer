@@ -3,6 +3,7 @@ mod audio;
 mod config;
 mod dsp;
 mod engines;
+mod translate;
 mod ui;
 mod vvcore;
 
@@ -53,6 +54,18 @@ struct Cli {
     /// Transcribe a WAV file with whisper and exit (no TUI).
     #[arg(long, value_name = "WAV", conflicts_with = "say")]
     transcribe: Option<PathBuf>,
+    /// Translate TEXT with the local LLM and exit (no TUI).
+    #[arg(long, value_name = "TEXT", conflicts_with_all = ["say", "transcribe"])]
+    translate: Option<String>,
+    /// With --translate: source language (default: the configured language).
+    #[arg(long, value_name = "LANG", requires = "translate")]
+    from: Option<String>,
+    /// With --translate: target language (default: translate.target).
+    #[arg(long, value_name = "LANG", requires = "translate")]
+    to: Option<String>,
+    /// Translation model name or .gguf path.
+    #[arg(long, value_name = "NAME|PATH")]
+    translate_model: Option<String>,
     /// Config file path.
     #[arg(long)]
     config: Option<PathBuf>,
@@ -93,6 +106,9 @@ fn main() -> Result<()> {
     if cli.open_jtalk_dict.is_some() {
         config.open_jtalk_dict = cli.open_jtalk_dict;
     }
+    if let Some(m) = cli.translate_model {
+        config.translate.model = m;
+    }
 
     // Route whisper.cpp / ggml logging away from the terminal.
     whisper_rs::install_logging_hooks();
@@ -102,6 +118,11 @@ fn main() -> Result<()> {
     }
     if let Some(path) = cli.transcribe {
         return transcribe(&config, &path);
+    }
+    if let Some(text) = cli.translate {
+        let from = cli.from.unwrap_or_else(|| config.language.clone());
+        let to = cli.to.unwrap_or_else(|| config.translate.target.clone());
+        return translate_cli(&config, &text, &from, &to);
     }
 
     silence_alsa_errors();
@@ -182,6 +203,18 @@ fn transcribe(config: &Config, path: &std::path::Path) -> Result<()> {
         started.elapsed()
     );
     println!("{text}");
+    Ok(())
+}
+
+/// Non-interactive translation for testing the LLM.
+fn translate_cli(config: &Config, text: &str, from: &str, to: &str) -> Result<()> {
+    let started = std::time::Instant::now();
+    let t = translate::translator(config, &|msg| eprintln!("{msg}"))?;
+    eprintln!("{}: ready in {:.2?}", t.label(), started.elapsed());
+    let started = std::time::Instant::now();
+    let out = t.translate(text, from, to)?;
+    eprintln!("{from} -> {to} in {:.2?}", started.elapsed());
+    println!("{out}");
     Ok(())
 }
 

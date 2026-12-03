@@ -248,11 +248,12 @@ fn transcribe_with(
     Ok(clean_transcript(&text))
 }
 
-fn download(url: &str, dest: &Path, progress: &dyn Fn(String)) -> Result<()> {
+/// Downloads `url` to `dest` through a `.part` file, reporting progress.
+pub(crate) fn download(url: &str, dest: &Path, progress: &dyn Fn(String)) -> Result<()> {
     if let Some(dir) = dest.parent() {
         std::fs::create_dir_all(dir)?;
     }
-    progress(format!("whisper モデルをダウンロードしています: {url}"));
+    progress(format!("モデルをダウンロードしています: {url}"));
     // A connect timeout makes ureq fall back to the next address (e.g. IPv4
     // when IPv6 is unroutable) instead of hanging on the first one.
     let agent: ureq::Agent = ureq::Agent::config_builder()
@@ -267,7 +268,9 @@ fn download(url: &str, dest: &Path, progress: &dyn Fn(String)) -> Result<()> {
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse().ok());
     let mut reader = resp.into_body().into_reader();
-    let part = dest.with_extension("bin.part");
+    let mut part = dest.as_os_str().to_owned();
+    part.push(".part");
+    let part = PathBuf::from(part);
     let mut file = std::fs::File::create(&part)?;
     let mut buf = vec![0u8; 1 << 16];
     let (mut done, mut next_report) = (0u64, 0u64);

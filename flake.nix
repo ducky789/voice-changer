@@ -42,22 +42,24 @@
 
       mkPackages = pkgs: rec {
         open-jtalk-dict = pkgs.callPackage ./nix/open-jtalk-dict.nix { };
-        withVoicevox = vvchanger: pkgs.callPackage ./nix/full.nix { inherit vvchanger open-jtalk-dict; };
+        withRuntime =
+          vvchanger: llama-cpp:
+          pkgs.callPackage ./nix/full.nix { inherit vvchanger open-jtalk-dict llama-cpp; };
 
         # whisper on the CPU / NVIDIA CUDA / any Vulkan GPU, without VOICEVOX.
         vvchanger = pkgs.callPackage ./nix/package.nix { };
         vvchanger-cuda-unwrapped = pkgs.callPackage ./nix/package.nix { acceleration = "cuda"; };
         vvchanger-vulkan-unwrapped = pkgs.callPackage ./nix/package.nix { acceleration = "vulkan"; };
 
-        # The same with VOICEVOX CORE: these are what you run.
-        vvchanger-full = withVoicevox vvchanger;
-        vvchanger-cuda = withVoicevox vvchanger-cuda-unwrapped;
-        vvchanger-vulkan = withVoicevox vvchanger-vulkan-unwrapped;
+        # The same with VOICEVOX CORE and llama.cpp: these are what you run.
+        vvchanger-full = withRuntime vvchanger pkgs.llama-cpp;
+        vvchanger-cuda = withRuntime vvchanger-cuda-unwrapped pkgs.llama-cpp-cuda;
+        vvchanger-vulkan = withRuntime vvchanger-vulkan-unwrapped pkgs.llama-cpp-vulkan;
         default = vvchanger-full;
       };
     in
     {
-      packages = forAllSystems (pkgs: removeAttrs (mkPackages pkgs) [ "withVoicevox" ]);
+      packages = forAllSystems (pkgs: removeAttrs (mkPackages pkgs) [ "withRuntime" ]);
 
       apps = forAllSystems (
         pkgs:
@@ -92,6 +94,8 @@
           env = ggmlEnv pkgs;
           VVCHANGER_VOICEVOX_CORE = "${pkgs.voicevox-core.wrapped}";
           VVCHANGER_OPEN_JTALK_DICT = "${self.packages.${pkgs.stdenv.hostPlatform.system}.open-jtalk-dict}";
+          VVCHANGER_LLAMA_INCLUDE = "${pkgs.llama-cpp.dev}/include";
+          VVCHANGER_LLAMA_CPP = "${pkgs.llama-cpp}";
         };
       });
 
