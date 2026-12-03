@@ -42,14 +42,14 @@ whisper.cpp と VOICEVOX CORE はどちらも **プロセス内に組み込む**
 
 - **whisper-rs** crate(whisper.cpp の Rust バインディング)を使う。whisper.cpp はビルド時にソースからコンパイルし、静的にリンクする(cmake と libclang が必要)。
 - モデル(ggml 形式)は設定 `whisper_model` で指定する。
-  - 名前(`small`、`large-v3-turbo-q5_0` など)を書くと、初回に Hugging Face(`ggerganov/whisper.cpp`)から `~/.cache/vvchanger/models/ggml-<名前>.bin` へダウンロードする。進み具合はログ欄に出る。途中で失敗したら `r` キーで再試行できる。
+  - 名前(`kotoba-whisper-v2.0-q5_0`、`small`、`large-v3-turbo-q5_0` など)を書くと、初回に Hugging Face から `~/.cache/vvchanger/models/ggml-<名前>.bin` へダウンロードする。`kotoba-whisper-` で始まる名前は `kotoba-tech/<名前から -q5_0 などを除いたもの>-ggml`、それ以外は公式の `ggerganov/whisper.cpp` から取得する。進み具合はログ欄に出る。途中で失敗したら `r` キーで再試行できる。
   - `.bin` のパスを書くと、そのファイルを使う(ダウンロードしない)。
 - 読み込みに成功したモデルだけを覚えておく(失敗したら再試行できるようにするため)。
 - 推論は貪欲法(greedy)、温度 0、発話ごとに文脈を引き継がない(`no_context`)。1.1 秒より短い音声は無音で埋める。
 - 読み込み直後に 1 秒の無音で一度推論しておく(ウォームアップ)。GPU 版は初回の推論でカーネルやシェーダーのコンパイル、GPU メモリの確保に数秒かかるため、最初の発話が遅れないようにする。whisper の作業領域(state)は 1 つだけ作り、ウォームアップと本番で使い回す。
 - スレッド数は `whisper_threads`(0 なら CPU コア数、最大 8)。
 - **CPU 最適化**: Nix のコンパイララッパーは `-march=native` を外すので、そのままだと SIMD 無しでビルドされて遅い。flake では x86_64 向けに AVX2/FMA/F16C(x86-64-v3、Haswell 以降)を明示し、OpenMP も有効にしている。
-- **GPU 版**: Cargo feature `cuda`(NVIDIA)または `vulkan`(Vulkan ドライバのある GPU)でビルドすると、whisper の推論を GPU で行う。flake にはどちらのパッケージもある(8 章)。GPU が使えないときは CPU で動く。ログ欄の「音声認識: whisper.cpp (ggml-large-v3-turbo-q5_0.bin, Vulkan)」のように、どの方式でビルドされたかが出る。
+- **GPU 版**: Cargo feature `cuda`(NVIDIA)または `vulkan`(Vulkan ドライバのある GPU)でビルドすると、whisper の推論を GPU で行う。flake にはどちらのパッケージもある(8 章)。GPU が使えないときは CPU で動く。ログ欄の「音声認識: whisper.cpp (ggml-kotoba-whisper-v2.0-q5_0.bin, Vulkan)」のように、どの方式でビルドされたかが出る。
 
 ### 2.2 VOICEVOX CORE の組み込み
 
@@ -122,7 +122,9 @@ VOICEVOX CORE のディレクトリは次の 2 つのレイアウトに対応す
 | whisper tiny で 3.5 秒の音声を認識 | 0.3〜0.4 秒(SIMD 有効時) |
 | VOICEVOX で 3.5 秒の音声を合成 | 1.5 秒前後(初回はモデル読み込みを含む) |
 
-既定の `large-v3-turbo-q5_0` は small より精度が高いが重く、**CPU では実用にならない**(3.5 秒の音声に約 25 秒)。CPU で使う場合は `whisper_model = "small"` にする。
+既定の `kotoba-whisper-v2.0-q5_0` は日本語の精度が高いが small より重く、**CPU では遅い**(3.5 秒の音声に約 12 秒)。CPU で使う場合は `whisper_model = "small"` にする。
+
+kotoba-whisper の出力には句読点が付かない(文の区切りは空白になる)。VOICEVOX はそのまま読み上げられる。
 
 ## 4. TUI
 
@@ -199,7 +201,7 @@ output_device = "alsa:pipewire"
 # voicevox_core_dir = "/path/to/voicevox_core"            # 省略時は $VVCHANGER_VOICEVOX_CORE
 # open_jtalk_dict = "/path/to/open_jtalk_dic_utf_8-1.11"   # 省略時は $VVCHANGER_OPEN_JTALK_DICT
 voicevox_cpu_threads = 0            # 0 = ライブラリの既定
-whisper_model = "large-v3-turbo-q5_0"   # モデル名、または .bin ファイルのパス
+whisper_model = "kotoba-whisper-v2.0-q5_0"   # モデル名、または .bin ファイルのパス
 whisper_threads = 0                 # 0 = 自動
 whisper_use_gpu = true              # GPU 版のとき GPU を使う
 whisper_gpu_device = 0              # GPU が複数あるときの番号
@@ -232,7 +234,12 @@ half_duplex = true
 | `base` | 142MB | |
 | `small` | 466MB | CPU でも実用的な速さ。CPU で使うならこれ |
 | `small-q5_1` | 190MB | small の量子化版。GPU で速い |
-| `large-v3-turbo-q5_0`(既定) | 547MB | 精度が高い。GPU 向け(CPU では非常に遅い) |
+| `large-v3-turbo-q5_0` | 547MB | 多言語で精度が高い。GPU 向け(CPU では非常に遅い) |
+| `kotoba-whisper-v2.0-q5_0`(既定) | 538MB | 日本語向け(下記)。GPU 向け |
+| `kotoba-whisper-v2.0` | 1.5GB | 上の量子化前の版 |
+| `kotoba-whisper-bilingual-v1.0(-q5_0)` | 1.5GB / 538MB | 日本語と英語の両方向け |
+
+**kotoba-whisper** は Kotoba Technologies が large-v3 を元に日本語で学習した蒸留モデル。デコーダを小さくしてあり、large-v3 に近い日本語精度で速い。v2.1 / v2.2 も公開されているが、モデルの重みは v2.0 と同じで(保存形式が違うだけ)、Python の Transformers 上で句読点付与や話者分離を足したものなので、whisper.cpp で使える最新版は v2.0 になる。
 | `medium` | 1.5GB | |
 
 ### 5.2 環境変数
@@ -306,12 +313,12 @@ vvc [OPTIONS]
   - 複数見えているときは設定 `whisper_gpu_device` で番号を選ぶ。
 - 実測(3.5 秒の音声の認識時間。GTX 1650 / Ryzen 内蔵 GPU / CPU 16 スレッド。ウォームアップ後):
 
-| 実行場所 | small(F16) | small-q5_1 | large-v3-turbo-q5_0(既定) |
-| --- | --- | --- | --- |
-| CPU | 2.1 秒 | — | 24.8 秒 |
-| Vulkan(AMD 内蔵 GPU) | 0.96 秒 | — | 3.6 秒 |
-| Vulkan(GTX 1650) | **0.32 秒** | **0.28 秒** | **1.13 秒** |
-| CUDA(GTX 1650) | 1.25 秒 | 0.50 秒 | 2.5 秒 |
+| 実行場所 | small(F16) | small-q5_1 | large-v3-turbo-q5_0 | kotoba-whisper-v2.0-q5_0(既定) |
+| --- | --- | --- | --- | --- |
+| CPU | 2.1 秒 | — | 24.8 秒 | 11.6 秒 |
+| Vulkan(AMD 内蔵 GPU) | 0.96 秒 | — | 3.6 秒 | 2.9 秒 |
+| Vulkan(GTX 1650) | **0.32 秒** | **0.28 秒** | **1.13 秒** | **1.09 秒** |
+| CUDA(GTX 1650) | 1.25 秒 | 0.50 秒 | 2.5 秒 | 2.4 秒 |
 
 - **GTX 1650 では Vulkan 版が最速**。GTX 1650 はテンソルコアが無く、F16 モデルの行列計算を cuBLAS で行う CUDA 版は遅くなる。テンソルコアのある RTX 系では CUDA 版のほうが速い可能性がある(未計測)。
 - 量子化モデル(`small-q5_1` など)はファイルが小さく(190MB)、GPU では速い。精度は F16 とほぼ同じだった(上の例では同じ結果)。

@@ -29,7 +29,7 @@ struct Cli {
     /// Output device name (overrides the config file).
     #[arg(long)]
     output: Option<String>,
-    /// whisper model name (e.g. small, large-v3-turbo-q5_0) or .bin path.
+    /// whisper model name (e.g. kotoba-whisper-v2.0-q5_0, small) or .bin path.
     #[arg(long)]
     whisper_model: Option<String>,
     /// VOICEVOX style id.

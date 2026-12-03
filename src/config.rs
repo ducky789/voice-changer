@@ -66,7 +66,8 @@ pub struct Config {
     pub open_jtalk_dict: Option<PathBuf>,
     /// VOICEVOX inference threads; 0 = library default.
     pub voicevox_cpu_threads: u16,
-    /// whisper.cpp ggml model: a name such as `small` (downloaded into the
+    /// whisper.cpp ggml model: a name such as `small` or
+    /// `kotoba-whisper-v2.0-q5_0` (downloaded into the
     /// cache directory on first use) or a path to a `.bin` file.
     pub whisper_model: String,
     /// whisper inference threads; 0 = automatic.
@@ -95,7 +96,7 @@ impl Default for Config {
             voicevox_core_dir: None,
             open_jtalk_dict: None,
             voicevox_cpu_threads: 0,
-            whisper_model: "large-v3-turbo-q5_0".into(),
+            whisper_model: "kotoba-whisper-v2.0-q5_0".into(),
             whisper_threads: 0,
             whisper_use_gpu: true,
             whisper_gpu_device: 0,
@@ -177,7 +178,7 @@ impl Config {
             .unwrap_or_else(std::env::temp_dir)
             .join("vvchanger")
             .join("models");
-        let url = format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{file}");
+        let url = whisper_model_url(m);
         (dir.join(file), Some(url))
     }
 
@@ -186,6 +187,24 @@ impl Config {
         let t = text.trim();
         t.is_empty() || self.ignore_phrases.iter().any(|p| p.trim() == t)
     }
+}
+
+/// Download URL of a ggml model given by name.
+///
+/// - `kotoba-whisper-<ver>[-q5_0]` (Japanese fine-tunes by Kotoba
+///   Technologies): `kotoba-tech/kotoba-whisper-<ver>-ggml`
+/// - anything else (`small`, `large-v3-turbo-q5_0`, ...): the official
+///   models in `ggerganov/whisper.cpp`
+fn whisper_model_url(name: &str) -> String {
+    let file = format!("ggml-{name}.bin");
+    if name.starts_with("kotoba-whisper-") {
+        let base = ["-q5_0", "-q5_1", "-q8_0"]
+            .iter()
+            .find_map(|q| name.strip_suffix(q))
+            .unwrap_or(name);
+        return format!("https://huggingface.co/kotoba-tech/{base}-ggml/resolve/main/{file}");
+    }
+    format!("https://huggingface.co/ggerganov/whisper.cpp/resolve/main/{file}")
 }
 
 #[cfg(test)]
@@ -210,16 +229,30 @@ mod tests {
         assert_eq!(c.style_id, 8);
         assert_eq!(c.vad.silence_ms, 900);
         assert_eq!(c.vad.threshold_db, -40.0);
-        assert_eq!(c.whisper_model, "large-v3-turbo-q5_0");
+        assert_eq!(c.whisper_model, "kotoba-whisper-v2.0-q5_0");
     }
 
     #[test]
     fn whisper_model_location() {
         let mut c = Config::default();
         let (path, url) = c.whisper_model_location();
-        assert!(path.ends_with("vvchanger/models/ggml-large-v3-turbo-q5_0.bin"));
+        assert!(path.ends_with("vvchanger/models/ggml-kotoba-whisper-v2.0-q5_0.bin"));
         assert_eq!(
             url.as_deref(),
+            Some(
+                "https://huggingface.co/kotoba-tech/kotoba-whisper-v2.0-ggml/resolve/main/ggml-kotoba-whisper-v2.0-q5_0.bin"
+            )
+        );
+        c.whisper_model = "kotoba-whisper-bilingual-v1.0".into();
+        assert_eq!(
+            c.whisper_model_location().1.as_deref(),
+            Some(
+                "https://huggingface.co/kotoba-tech/kotoba-whisper-bilingual-v1.0-ggml/resolve/main/ggml-kotoba-whisper-bilingual-v1.0.bin"
+            )
+        );
+        c.whisper_model = "large-v3-turbo-q5_0".into();
+        assert_eq!(
+            c.whisper_model_location().1.as_deref(),
             Some(
                 "https://huggingface.co/ggerganov/whisper.cpp/resolve/main/ggml-large-v3-turbo-q5_0.bin"
             )
