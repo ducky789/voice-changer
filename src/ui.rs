@@ -219,8 +219,6 @@ fn draw_spectrum(f: &mut Frame, app: &App, area: Rect) {
     let playing = app.meters.playing.load(ordering);
     let in_state = if !app.running() {
         "停止中"
-    } else if playing && app.config().vad.half_duplex {
-        "読み上げ中(マイクは無視)"
     } else if app.meters.vad_active.load(ordering) {
         "● 発話中"
     } else {

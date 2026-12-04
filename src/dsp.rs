@@ -96,17 +96,6 @@ impl Vad {
         self.in_speech
     }
 
-    /// Drops any partial utterance and pre-roll (the noise estimate is
-    /// kept).
-    pub fn reset(&mut self) {
-        self.preroll.clear();
-        self.buf.clear();
-        self.in_speech = false;
-        self.loud_run = 0;
-        self.speech_frames = 0;
-        self.silence_frames = 0;
-    }
-
     pub fn push_frame(&mut self, frame: &[f32], cfg: &VadConfig) -> Option<Vec<f32>> {
         let level = rms_db(frame);
         if self.levels.len() == self.levels_cap {

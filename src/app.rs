@@ -212,16 +212,6 @@ pub const PARAMS: &[ParamSpec] = &[
         fmt: |v| format!("{v:.0} s"),
     },
     ParamSpec {
-        label: "半二重",
-        min: 0.0,
-        max: 1.0,
-        step: 1.0,
-        default: 0.0,
-        get: |c| if c.vad.half_duplex { 1.0 } else { 0.0 },
-        set: |c, v| c.vad.half_duplex = v >= 0.5,
-        fmt: on_off,
-    },
-    ParamSpec {
         label: "翻訳して話す",
         min: 0.0,
         max: 1.0,

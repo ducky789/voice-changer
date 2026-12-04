@@ -43,7 +43,6 @@ pub struct VadConfig {
     pub silence_ms: u32,
     pub min_speech_ms: u32,
     pub max_utterance_s: f64,
-    pub half_duplex: bool,
 }
 
 impl Default for VadConfig {
@@ -56,7 +55,6 @@ impl Default for VadConfig {
             silence_ms: 400,
             min_speech_ms: 250,
             max_utterance_s: 15.0,
-            half_duplex: false,
         }
     }
 }
