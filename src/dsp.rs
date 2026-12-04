@@ -470,9 +470,9 @@ mod tests {
         signal.extend(vec![0.0; sr as usize]);
         let out = feed(&mut vad, &signal, &cfg);
         assert_eq!(out.len(), 1);
-        // 1s of speech + 300ms pre-roll + 600ms trailing silence.
+        // 1s of speech + 300ms pre-roll + 400ms trailing silence.
         let secs = out[0].len() as f32 / sr as f32;
-        assert!((1.8..2.0).contains(&secs), "{secs}");
+        assert!((1.6..1.8).contains(&secs), "{secs}");
     }
 
     #[test]

@@ -200,7 +200,7 @@ VOICEVOX は日本語しか読めないので、翻訳した英語は **Kokoro-8
 
 ### 3.7 遅延の目安
 
-発話の終わりから声が出るまで: `silence_ms`(既定 600ms)+ 認識時間 + 最初の部分の合成時間。再生のたびにログに「無音待ち 0.60 + 認識 0.80 + 合成 0.50 = 1.90 秒」のように内訳を出す。
+発話の終わりから声が出るまで: `silence_ms`(既定 400ms)+ 認識時間 + 最初の部分の合成時間。再生のたびにログに「無音待ち 0.60 + 認識 0.80 + 合成 0.50 = 1.90 秒」のように内訳を出す。
 
 実測(GPU 版、GTX 1650 Vulkan、kotoba-whisper、ずんだもん。VOICEVOX で作った 2〜7 秒の発話を仮想マイクに流した):
 
@@ -215,7 +215,7 @@ VOICEVOX は日本語しか読めないので、翻訳した英語は **Kokoro-8
 - **VOICEVOX を分割して合成**し、最初の部分から再生する(3.3)。
 - **ボイスの事前準備**(3.3)。
 
-さらに縮めるには `silence_ms`(設定の「無音判定」)を下げる。400ms にすると 0.2 秒速くなるが、息継ぎで文が切れやすくなる。
+`silence_ms`(設定の「無音判定」)は既定 400ms(以前は 600ms。0.2 秒速い)。息継ぎで文が切れるときは上げる。
 
 既定のモデルはビルドで変わる。GPU 版(CUDA / Vulkan)は日本語の精度が高い `kotoba-whisper-v2.0-q5_0`、CPU 版は `small`(kotoba-whisper は CPU では 3.5 秒の音声に約 12 秒かかるため)。設定ファイルで `whisper_model` を書けばどちらでも上書きできる。
 
@@ -313,7 +313,7 @@ Kokoro: 3.65 秒の英語を CPU で約 1.2 秒(初回の読み込みは約 0.9 
 | 自動しきい値 | `vad.auto_threshold` | オン / オフ | — | オン |
 | 雑音との差 | `vad.noise_margin_db` | 3〜30 dB | 1 | 10 dB |
 | AI発話判定 | `vad.ai_check` | オン / オフ | — | オン |
-| 無音判定 | `vad.silence_ms` | 200〜2000 ms | 50 | 600 ms |
+| 無音判定 | `vad.silence_ms` | 200〜2000 ms | 50 | 400 ms |
 | 最短発話 | `vad.min_speech_ms` | 100〜1000 ms | 50 | 250 ms |
 | 最長発話 | `vad.max_utterance_s` | 3〜30 s | 1 | 15 s |
 | 半二重 | `vad.half_duplex` | オン / オフ | — | オン |
@@ -352,7 +352,7 @@ threshold_db = -40.0                # 自動調整中は下限
 auto_threshold = true               # しきい値を雑音に合わせて上げる
 noise_margin_db = 10.0              # 雑音からどれだけ上をしきい値にするか
 ai_check = true                     # Silero VAD で声が無い区間を捨てる
-silence_ms = 600
+silence_ms = 400
 min_speech_ms = 250
 max_utterance_s = 15.0
 half_duplex = true

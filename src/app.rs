@@ -186,7 +186,7 @@ pub const PARAMS: &[ParamSpec] = &[
         min: 200.0,
         max: 2000.0,
         step: 50.0,
-        default: 600.0,
+        default: 400.0,
         get: |c| c.vad.silence_ms as f64,
         set: |c, v| c.vad.silence_ms = v as u32,
         fmt: |v| format!("{v:.0} ms"),
