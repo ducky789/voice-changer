@@ -93,7 +93,7 @@ whisper-rs は whisper.cpp と一緒に **ggml を静的にリンク**する。l
 - 構造体(`llama_model_params` など)の定義は、ビルド時に bindgen で **同じビルドの `llama.h`** から生成する(build.rs、環境変数 `VVCHANGER_LLAMA_INCLUDE`)。関数は `libloading` で解決する。
 - ggml のバックエンドは `ggml_backend_load_all_from_path` で `bin/`(無ければ `lib/`)から読み込む。CPU は実行時に CPU の世代を判定して最適なものが選ばれる。
 - 翻訳器はプロセスで 1 つ。読み込みに成功したものだけを覚える。読み込み直後に一度翻訳しておく(GPU のシェーダーのコンパイルなど)。
-- GPU 版では `translate.gpu_layers`(既定 99 = 全層)を GPU に載せる。GPU のメモリが足りずにモデルかコンテキストを作れなかったら、層の数を半分ずつ減らして(32, 16, … , 0 = CPU のみ)作り直す。GTX 1650(4GB)で whisper を 2 つ(kotoba + large-v3-turbo)載せたときは 16 層になり、翻訳 1 文が約 2 秒だった(VRAM 使用量は約 3.6GB)。実際の層の数はログの「翻訳: llama.cpp (…, GPU 16 層)」でわかる。
+- GPU 版では `translate.gpu_layers`(既定 99 = 全層)を GPU に載せる。GPU のメモリが足りずにモデルかコンテキストを作れなかったら、層の数を半分ずつ減らして(32, 16, … , 0 = CPU のみ)作り直す。GTX 1650(4GB)で whisper を 2 つ(kotoba + large-v3-turbo)載せたとき、既定の PLaMo 3 Translate 2B は全層が載る(VRAM 使用量は約 3.5GB)。TranslateGemma 4B では 16 層になり、翻訳 1 文が約 2 秒だった。実際の層の数はログの「翻訳: llama.cpp (…, GPU 16 層)」でわかる。
 - 推論は貪欲法。1 文ごとに KV キャッシュを消す(文脈は引き継がない)。最大 256 トークン、コンテキスト 2048。
 - プロンプトはモデル名で切り替える。
 
@@ -204,13 +204,12 @@ VOICEVOX は日本語しか読めないので、翻訳した英語は **Kokoro-8
 
 kotoba-whisper の出力には句読点が付かない(文の区切りは空白になる)。VOICEVOX はそのまま読み上げられる。
 
-翻訳(TranslateGemma 4B Q4_K_M、日本語 1 文 → 英語。読み込み・準備の後):
+翻訳(PLaMo 3 Translate 2B Q4_K_M、1 文の平均。読み込み・準備の後。他のモデルは 5.2 の比較を参照):
 
 | 実行場所 | 時間 |
 | --- | --- |
-| CPU(16 スレッド) | 3〜6 秒 |
-| Vulkan(GTX 1650、`VK_ICD_FILENAMES` で NVIDIA を選択) | **0.65 秒** |
-| 参考: LFM2-350M-ENJP-MT(CPU) | 0.8 秒 |
+| CPU(16 スレッド) | 0.9 秒 |
+| Vulkan(GTX 1650、`VK_ICD_FILENAMES` で NVIDIA を選択) | **0.34 秒** |
 
 Kokoro: 3.65 秒の英語を CPU で約 1.2 秒(初回の読み込みは約 0.9 秒)。
 
