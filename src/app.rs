@@ -10,9 +10,10 @@ use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::audio::{self, DeviceEntry, Event, Level, Meters, Session};
 use crate::config::Config;
+use crate::config::TtsEngine;
 use crate::engines::Style;
 use crate::listen::{Listener, Subtitle};
-use crate::{dsp, foreign_tts};
+use crate::{aquestalk, dsp, foreign_tts};
 
 const MAX_LOG: usize = 500;
 
@@ -210,6 +211,40 @@ pub const PARAMS: &[ParamSpec] = &[
         get: |c| c.vad.max_utterance_s,
         set: |c, v| c.vad.max_utterance_s = v,
         fmt: |v| format!("{v:.0} s"),
+    },
+    ParamSpec {
+        label: "合成エンジン",
+        min: 0.0,
+        max: 1.0,
+        step: 1.0,
+        default: 0.0,
+        get: |c| match c.tts_engine {
+            TtsEngine::Voicevox => 0.0,
+            TtsEngine::Aquestalk => 1.0,
+        },
+        set: |c, v| {
+            c.tts_engine = if v >= 0.5 {
+                TtsEngine::Aquestalk
+            } else {
+                TtsEngine::Voicevox
+            }
+        },
+        fmt: |v| if v >= 0.5 { "AquesTalk" } else { "VOICEVOX" }.into(),
+    },
+    ParamSpec {
+        label: "ゆっくりの声",
+        min: 0.0,
+        max: (aquestalk::VOICES.len() - 1) as f64,
+        step: 1.0,
+        default: 0.0,
+        get: |c| {
+            aquestalk::VOICES
+                .iter()
+                .position(|(v, _)| *v == c.aquestalk.voice)
+                .unwrap_or(0) as f64
+        },
+        set: |c, v| c.aquestalk.voice = aquestalk::VOICES[v as usize].0.into(),
+        fmt: |v| aquestalk::VOICES[v as usize].1.into(),
     },
     ParamSpec {
         label: "翻訳して話す",
@@ -458,6 +493,15 @@ impl App {
     }
 
     pub fn style_label(&self) -> String {
+        {
+            let c = self.config();
+            if c.tts_engine == crate::config::TtsEngine::Aquestalk {
+                return format!(
+                    "AquesTalk {}",
+                    crate::aquestalk::voice_label(&c.aquestalk.voice)
+                );
+            }
+        }
         let id = self.config().style_id;
         self.styles
             .iter()

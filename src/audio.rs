@@ -701,6 +701,17 @@ fn synthesize_job(
     play: &mut Player<'_>,
 ) -> Result<()> {
     let tc = &cfg.translate;
+    if (!tc.enabled || tc.target == cfg.language)
+        && cfg.tts_engine == crate::config::TtsEngine::Aquestalk
+    {
+        let samples = crate::aquestalk::synthesize(cfg, text, rate)?;
+        let voice = format!(
+            "AquesTalk {}",
+            crate::aquestalk::voice_label(&cfg.aquestalk.voice)
+        );
+        play(text, Some(voice), samples);
+        return Ok(());
+    }
     if !tc.enabled || tc.target == cfg.language {
         // In pieces: playback starts after the first few moras.
         return engines::synthesize_chunks(cfg, text, cfg.style_id, rate, &mut |samples| {
@@ -754,7 +765,15 @@ pub fn spawn_translate_init(cfg: Arc<Mutex<Config>>, events: Sender<Event>) {
 /// Synthesizes a single mora with the selected voice: the first synthesis
 /// with a voice loads its model and takes about a second longer.
 fn warm_up_voice(cfg: &Config) {
-    let _ = engines::synthesize(cfg, "あ", cfg.style_id, 24000);
+    match cfg.tts_engine {
+        crate::config::TtsEngine::Voicevox => {
+            let _ = engines::synthesize(cfg, "あ", cfg.style_id, 24000);
+        }
+        // Loads the libraries and the dictionary.
+        crate::config::TtsEngine::Aquestalk => {
+            let _ = crate::aquestalk::synthesize(cfg, "あ", 24000);
+        }
+    }
 }
 
 /// Prepares the selected voice in the background (after switching voices).

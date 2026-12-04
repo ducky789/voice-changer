@@ -166,6 +166,16 @@ VOICEVOX は日本語しか読めないので、翻訳した英語は **Kokoro-8
 4. 再生待ちの音声は順番に再生する。「再生中止」で、待ちの文と再生中の音声を捨てる(世代番号で古いジョブを無効にする)。
 5. 起動時とボイスを切り替えたときに 1 モーラだけ合成しておく(そのボイスの最初の合成はモデルの準備で約 1 秒余計にかかるため)。
 
+### 3.3.1 AquesTalk(ゆっくりボイス)
+
+設定 `tts_engine = "aquestalk"`(TUI の設定「合成エンジン」)で、VOICEVOX の代わりに **AquesTalk1**(アクエスト、いわゆる「ゆっくりボイス」)で読み上げる。翻訳して話すときは Kokoro のまま。
+
+- AquesTalk1 はかなの音声記号列しか読めないので、認識した漢字かな交じり文を **AqKanji2Koe** で音声記号列に変換してから合成する。出力は 8kHz で、出力デバイスのレートにリサンプリングする。長い文は「。」ごとに合成する。
+- どちらもアクエストの製品で再配布できないため Nix パッケージには含めない。<https://www.a-quest.com/download.html> から AquesTalk1 Linux と AqKanji2Koe Linux のパッケージを各自ダウンロードして展開し、`[aquestalk]` の `dir` / `kanji2koe_dir`(または `$VVCHANGER_AQUESTALK` / `$VVCHANGER_AQKANJI2KOE`)で指す。ライブラリは `dlopen` で読む(`lib64/<声>/libAquesTalk.so*`、`libAqKanji2Koe.so*`、辞書 `aq_dic/aqdic.bin` をディレクトリから探す)。
+- 声は 9 種(`f1` 女性1 = いわゆるゆっくり、`f2`、`f3`、`m1`、`m2`、`r1`、`dvd`、`jgr`、`imd1`)。声ごとに別の `libAquesTalk.so` を読み込む。TUI の設定「ゆっくりの声」で選ぶ。話速は `voice.speed_scale`(50〜300%)、音量は `voice.volume_scale` を使う。音高・抑揚は効かない。
+- ライセンスキーが無いと評価版として動き、「ナ行・マ行」がすべて「ヌ」になる。評価版は製品の評価目的のみ。個人の非営利利用でも、自作アプリに組み込んで使い続けるには個人開発ライセンス(発行手数料 1,980 円)などが必要。キーは `dev_key` / `usr_key` / `kanji2koe_dev_key` に書く。
+- `vvc --tts-bench FILE` で、FILE の各行を VOICEVOX と AquesTalk で合成して時間を比べる。
+
 ### 3.4 ボイス
 
 - 各モデルのメタデータから一覧を作り、`type == "talk"` のスタイルを「話者名 / スタイル名」として並べる。
@@ -332,6 +342,7 @@ whisper_model = "small"             # モデル名、または .bin ファイル
                                     # 既定のままなら保存時に書き出さない(ビルドの既定に従う)
 whisper_threads = 0                 # 0 = 自動
 whisper_short_window = true         # 認識の窓を 15 秒にして約 2 倍速くする
+tts_engine = "voicevox"             # "voicevox" または "aquestalk"(3.3.1)
 whisper_use_gpu = true              # GPU 版のとき GPU を使う
 whisper_gpu_device = 0              # GPU が複数あるときの番号
 whisper_flash_attn = true           # 既定: GPU 版はオン、CPU 版はオフ(CPU では遅くなる)

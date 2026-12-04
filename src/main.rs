@@ -1,4 +1,5 @@
 mod app;
+mod aquestalk;
 mod audio;
 mod config;
 mod dsp;
@@ -73,6 +74,10 @@ struct Cli {
     /// `ms<TAB>from<TAB>to<TAB>text<TAB>translation` per line (no TUI).
     #[arg(long, value_name = "FILE", conflicts_with_all = ["say", "transcribe", "translate"])]
     translate_bench: Option<PathBuf>,
+    /// Synthesize every line of FILE with VOICEVOX and AquesTalk and
+    /// compare their speed (no TUI).
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["say", "transcribe", "translate"])]
+    tts_bench: Option<PathBuf>,
     /// Translation model name or .gguf path.
     #[arg(long, value_name = "NAME|PATH")]
     translate_model: Option<String>,
@@ -138,6 +143,9 @@ fn main() -> Result<()> {
         return translate_cli(&config, &text, &from, &to);
     }
 
+    if let Some(path) = cli.tts_bench {
+        return tts_bench(&config, &path);
+    }
     if let Some(path) = cli.translate_bench {
         return translate_bench(&config, &path);
     }
@@ -275,6 +283,48 @@ fn translate_cli(config: &Config, text: &str, from: &str, to: &str) -> Result<()
     let out = t.translate(text, from, to)?;
     eprintln!("{from} -> {to} in {:.2?}", started.elapsed());
     println!("{out}");
+    Ok(())
+}
+
+fn tts_bench(config: &Config, path: &std::path::Path) -> Result<()> {
+    const RATE: u32 = 24000;
+    let lines: Vec<String> = std::fs::read_to_string(path)?
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(String::from)
+        .collect();
+    let secs = |d: Duration| d.as_secs_f64();
+    // Warm up both (library loading, voice models, dictionary).
+    engines::synthesize(config, "あ", config.style_id, RATE)?;
+    aquestalk::synthesize(config, "あ", RATE)?;
+    println!("text\tvv_first_s\tvv_total_s\tvv_audio_s\taq_koe_s\taq_total_s\taq_audio_s\tkoe");
+    for text in &lines {
+        let started = std::time::Instant::now();
+        let mut first = None;
+        let mut n = 0usize;
+        engines::synthesize_chunks(config, text, config.style_id, RATE, &mut |c| {
+            first.get_or_insert(started.elapsed());
+            n += c.len();
+            true
+        })?;
+        let vv_total = started.elapsed();
+        let started = std::time::Instant::now();
+        let koe = aquestalk::to_koe(config, text)?;
+        let koe_time = started.elapsed();
+        let started = std::time::Instant::now();
+        let aq = aquestalk::synthesize(config, text, RATE)?;
+        let aq_total = started.elapsed();
+        println!(
+            "{text}\t{:.3}\t{:.3}\t{:.2}\t{:.4}\t{:.4}\t{:.2}\t{koe}",
+            secs(first.unwrap_or_default()),
+            secs(vv_total),
+            n as f64 / f64::from(RATE),
+            secs(koe_time),
+            secs(aq_total),
+            aq.len() as f64 / f64::from(RATE),
+        );
+    }
     Ok(())
 }
 
