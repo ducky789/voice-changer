@@ -99,7 +99,9 @@ whisper-rs は whisper.cpp と一緒に **ggml を静的にリンク**する。l
 
 | モデル | プロンプト |
 | --- | --- |
-| `translategemma-*`(既定) | モデルカードの形式。ユーザーの発言 1 つに「You are a professional {原語} ({コード}) to {訳語} ({コード}) translator. …」と本文 |
+| `translategemma-*` | モデルカードの形式。ユーザーの発言 1 つに「You are a professional {原語} ({コード}) to {訳語} ({コード}) translator. …」と本文 |
+| `plamo-*translate*`(既定) | チャットテンプレートを使わず、モデルカードの PFML3 を直接組み立てる(`<\|plamo:tag\|>dataset<\|plamo:msg\|>translation<\|plamo:tag\|>input<\|plamo:msg\|>{本文}<\|plamo:tag\|>output<\|plamo:key\|>lang<\|plamo:val\|>{訳語コード}<\|plamo:msg\|>`)。`<\|plamo:tag\|>` か `<\|plamo:bos\|>` が出たら止める |
+| `hy-mt*` / `hunyuan-mt*` | ユーザーの発言 1 つに「Translate the following segment into {訳語}, without additional explanation.」+ 本文(中国語が絡むときはモデルカードの中国語版) |
 | `lfm2-*-enjp-*` | システムプロンプト「Translate to {訳語}.」+ 本文 |
 | それ以外 | システムプロンプト「Translate the user's {原語} text into {訳語}. Reply with the translation only.」+ 本文 |
 
@@ -325,7 +327,7 @@ half_duplex = true
 [translate]
 enabled = false                     # 自分の声を翻訳して英語で読み上げる(t キー)
 target = "en"
-model = "translategemma-4b-it-q4_k_m"   # 名前、hf:<owner>/<repo>/<file>.gguf、または .gguf のパス
+model = "plamo-3-translate-2b-q4_k_m"   # 名前、hf:<owner>/<repo>/<file>.gguf、または .gguf のパス
 # llama_cpp_dir = "/path/to/llama.cpp"  # 省略時は $VVCHANGER_LLAMA_CPP
 gpu_layers = 99                     # GPU 版の llama.cpp のとき GPU に載せる層の数
 threads = 0                         # 0 = 自動
@@ -366,10 +368,10 @@ whisper_model = "small"             # 多言語モデル(既定: CPU 版は smal
 
 | 名前 | 取得元 | サイズ | 目安 |
 | --- | --- | --- | --- |
-| `translategemma-4b-it-q4_k_m`(既定) | `mradermacher/translategemma-4b-it-GGUF` | 2.5GB | Google の翻訳専用モデル(Gemma 3 ベース、55 言語、任意の方向)。GPU 向け |
+| `translategemma-4b-it-q4_k_m` | `mradermacher/translategemma-4b-it-GGUF` | 2.5GB | Google の翻訳専用モデル(Gemma 3 ベース、55 言語、任意の方向)。GPU 向け |
 | `translategemma-4b-it-<量子化>` | 同上 | | `q8_0`、`q5_k_m` など |
 | `lfm2-350m-enjp-mt-q5_k_m` | `LiquidAI/LFM2-350M-ENJP-MT-GGUF` | 260MB | 日本語⇔英語専用。CPU でも速い。短い挨拶などは不安定 |
-| `plamo-3-translate-2b-q4_k_m` | `pfnet/plamo-3-translate-2b-GGUF` | 1.8GB | PFN の翻訳専用モデル(53 言語)。下の比較で品質・速度とも最良。PLaMo Community License(個人・非商用は無償、商用は要登録) |
+| `plamo-3-translate-2b-q4_k_m`(既定) | `pfnet/plamo-3-translate-2b-GGUF` | 1.8GB | PFN の翻訳専用モデル(53 言語)。下の比較で品質・速度とも最良。PLaMo Community License(個人・非商用は無償、商用は要登録) |
 | `hy-mt2-1.8b-q4_k_m` / `hy-mt1.5-1.8b-q4_k_m` / `hy-mt1.5-7b-q4_k_m` | `tencent/Hy-MT2-1.8B-GGUF` など | 1.1GB / 1.1GB / 4.6GB | Tencent の翻訳専用モデル(33 言語)。中国語に強い |
 | `hf:<owner>/<repo>/<file>.gguf` | 指定どおり | | 任意の GGUF。上の表に無いモデルは「それ以外」のプロンプトになる |
 

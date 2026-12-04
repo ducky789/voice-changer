@@ -126,7 +126,7 @@ impl Default for ForeignTtsConfig {
 
 /// Default translation model: Google TranslateGemma 4B (55 languages, any
 /// direction), 4-bit.
-pub const DEFAULT_TRANSLATE_MODEL: &str = "translategemma-4b-it-q4_k_m";
+pub const DEFAULT_TRANSLATE_MODEL: &str = "plamo-3-translate-2b-q4_k_m";
 
 /// Machine translation with a local LLM (llama.cpp).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -137,7 +137,8 @@ pub struct TranslateConfig {
     pub enabled: bool,
     /// Target language of the user's speech (whisper language code).
     pub target: String,
-    /// GGUF model: a known name (`translategemma-4b-it-q4_k_m`,
+    /// GGUF model: a known name (`plamo-3-translate-2b-q4_k_m`,
+    /// `translategemma-4b-it-q4_k_m`, `hy-mt2-1.8b-q4_k_m`,
     /// `lfm2-350m-enjp-mt-q5_k_m`), `hf:<owner>/<repo>/<file>.gguf`, or a
     /// path to a `.gguf` file.
     pub model: String,
@@ -520,6 +521,9 @@ mod tests {
     #[test]
     fn translate_model_location() {
         let mut t = TranslateConfig::default();
+        let (path, _) = t.model_location().unwrap();
+        assert!(path.ends_with("vvchanger/models/plamo-3-translate-2b-q4_k_m.gguf"));
+        t.model = "translategemma-4b-it-q4_k_m".into();
         let (path, url) = t.model_location().unwrap();
         assert!(path.ends_with("vvchanger/models/translategemma-4b-it-q4_k_m.gguf"));
         assert_eq!(
