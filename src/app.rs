@@ -288,7 +288,8 @@ const CLIP_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Spectrum view: bands from `SPECTRUM_LO` to `SPECTRUM_HI` Hz (the range
 /// of the voice), shown from `SPECTRUM_FLOOR_DB` to `SPECTRUM_TOP_DB`.
-pub const SPECTRUM_BANDS: usize = 40;
+/// One band per braille dot column of a wide terminal.
+pub const SPECTRUM_BANDS: usize = 256;
 pub const SPECTRUM_LO: f32 = 80.0;
 pub const SPECTRUM_HI: f32 = 8000.0;
 const SPECTRUM_FLOOR_DB: f32 = -80.0;

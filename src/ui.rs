@@ -3,10 +3,10 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
+use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
-
-use tui_chart::Spectrum;
 
 use crate::app::{App, Focus, PARAMS};
 use crate::audio::{DeviceEntry, Level};
@@ -177,26 +177,13 @@ fn draw_menu(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// Column of each bar as `tui_chart::Spectrum` lays out `n` bars in
-/// `width` columns (so that labels line up with the bars).
-fn spectrum_columns(n: usize, width: usize) -> Vec<usize> {
-    if n == 0 || width == 0 {
-        return Vec::new();
-    }
-    let (mut bw, mut gap) = (((width + 1) / n).saturating_sub(1).max(1), 1);
-    if n * bw + (n - 1) * gap > width {
-        bw = 1;
-        gap = usize::from(n * 2 - 1 <= width);
-    }
-    let shown = n.min((width + gap) / (bw + gap));
-    let used = shown * bw + shown.saturating_sub(1) * gap;
-    let x0 = (width - used) / 2;
-    (0..shown).map(|i| x0 + i * (bw + gap)).collect()
+/// Terminal column of band `i` of `n` in a canvas `width` columns wide.
+fn band_column(i: usize, n: usize, width: usize) -> usize {
+    i * width / n.max(1)
 }
 
-/// Frequency labels under the bars.
+/// Frequency labels under the spectrum.
 fn spectrum_labels(bands: &[(f32, f32)], width: usize) -> String {
-    let cols = spectrum_columns(bands.len(), width);
     let mut line = vec![' '; width];
     for (hz, text) in [
         (100.0, "100"),
@@ -210,9 +197,7 @@ fn spectrum_labels(bands: &[(f32, f32)], width: usize) -> String {
         let Some(i) = bands.iter().position(|&(lo, hi)| lo <= hz && hz < hi) else {
             continue;
         };
-        let Some(&x) = cols.get(i) else {
-            continue;
-        };
+        let x = band_column(i, bands.len(), width);
         for (k, c) in text.chars().enumerate() {
             if let Some(slot) = line.get_mut(x + k) {
                 *slot = c;
@@ -221,6 +206,13 @@ fn spectrum_labels(bands: &[(f32, f32)], width: usize) -> String {
     }
     line.into_iter().collect()
 }
+
+/// Height zones of the spectrum: green, then yellow, then red on top.
+const SPECTRUM_ZONES: [(f64, f64, Color); 3] = [
+    (0.0, 0.6, Color::Green),
+    (0.6, 0.85, Color::Yellow),
+    (0.85, 1.0, Color::Red),
+];
 
 fn draw_spectrum(f: &mut Frame, app: &App, area: Rect) {
     let ordering = std::sync::atomic::Ordering::Relaxed;
@@ -247,10 +239,30 @@ fn draw_spectrum(f: &mut Frame, app: &App, area: Rect) {
     }
     let [bars, labels] = Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).areas(inner);
     let sp = &app.spectrum;
-    f.render_widget(
-        Spectrum::new(sp.bars.iter().copied()).peaks(sp.peaks.iter().copied()),
-        bars,
-    );
+    let n = sp.bars.len() as f64;
+    // Braille dots: 2 x 4 per cell, one band per dot column on a wide
+    // terminal.
+    let canvas = Canvas::default()
+        .marker(Marker::Braille)
+        .x_bounds([0.0, (n - 1.0).max(1.0)])
+        .y_bounds([0.0, 1.0])
+        .paint(|ctx| {
+            for (i, (&v, &peak)) in sp.bars.iter().zip(&sp.peaks).enumerate() {
+                let x = i as f64;
+                for (lo, hi, color) in SPECTRUM_ZONES {
+                    if v > lo {
+                        ctx.draw(&CanvasLine::new(x, lo, x, v.min(hi), color));
+                    }
+                }
+                if peak > 0.02 {
+                    ctx.draw(&Points {
+                        coords: &[(x, peak)],
+                        color: Color::White,
+                    });
+                }
+            }
+        });
+    f.render_widget(canvas, bars);
     f.render_widget(
         Paragraph::new(spectrum_labels(&sp.bands, labels.width as usize)).dark_gray(),
         labels,
@@ -648,18 +660,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn labels_line_up_with_bars() {
-        let bands = crate::dsp::log_bands(80.0, 8000.0, 40);
-        let cols = spectrum_columns(40, 119);
-        assert_eq!(cols.len(), 40);
-        assert_eq!(cols[1] - cols[0], 3);
-        let line = spectrum_labels(&bands, 119);
+    fn labels_line_up_with_bands() {
+        let bands = crate::dsp::log_bands(80.0, 8000.0, 256);
+        let line = spectrum_labels(&bands, 120);
         let i = bands
             .iter()
             .position(|&(lo, hi)| lo <= 1000.0 && 1000.0 < hi)
             .unwrap();
-        assert_eq!(&line[cols[i]..cols[i] + 2], "1k");
-        // Narrow panels squeeze or drop bars but never overflow.
-        assert!(spectrum_columns(40, 30).iter().all(|&x| x < 30));
+        let x = band_column(i, bands.len(), 120);
+        assert_eq!(&line[x..x + 2], "1k");
+        assert_eq!(band_column(255, 256, 120), 119);
     }
 }

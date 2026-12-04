@@ -166,8 +166,8 @@ pub struct SpectrumAnalyzer {
     buf: Vec<rustfft::num_complex::Complex<f32>>,
 }
 
-/// FFT size of the spectrum view (43 ms at 48 kHz).
-pub const SPECTRUM_FFT: usize = 2048;
+/// FFT size of the spectrum view (85 ms at 48 kHz, 11.7 Hz per bin).
+pub const SPECTRUM_FFT: usize = 4096;
 
 impl Default for SpectrumAnalyzer {
     fn default() -> Self {
@@ -221,8 +221,11 @@ impl SpectrumAnalyzer {
                     let p = if a < b {
                         (a..b).map(power).fold(0.0, f32::max)
                     } else {
-                        // Band narrower than a bin: the nearest bin.
-                        power((((lo + hi) / 2.0 / bin_hz).round() as usize).min(n / 2))
+                        // Band narrower than a bin: interpolate between
+                        // the two bins around its center.
+                        let pos = ((lo + hi) / 2.0 / bin_hz).min((n / 2 - 1) as f32);
+                        let (k, t) = (pos.floor() as usize, pos.fract());
+                        power(k) * (1.0 - t) + power(k + 1) * t
                     };
                     10.0 * p.max(1e-12).log10()
                 })
@@ -442,7 +445,7 @@ mod tests {
         let sr = 48000;
         let bands = log_bands(80.0, 8000.0, 40);
         let mut a = SpectrumAnalyzer::default();
-        // 1.5 kHz (exactly bin 64) at -6 dBFS.
+        // 1.5 kHz (exactly on a bin) at -6 dBFS.
         let tone: Vec<f32> = (0..SPECTRUM_FFT)
             .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 1500.0 * i as f32 / sr as f32).sin())
             .collect();

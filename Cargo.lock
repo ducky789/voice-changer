@@ -2558,16 +2558,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "tui-chart"
-version = "0.7.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "43a8729cc269e24a74ac9ed353caa0d78a4367efdfb8fc994a8a0078fc294451"
-dependencies = [
- "ratatui",
- "unicode-width",
-]
-
-[[package]]
 name = "typenum"
 version = "1.20.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2707,7 +2697,6 @@ dependencies = [
  "serde",
  "serde_json",
  "toml",
- "tui-chart",
  "ureq",
  "whisper-rs",
 ]
