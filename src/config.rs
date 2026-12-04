@@ -212,6 +212,20 @@ fn gguf_model_url(name: &str) -> Option<String> {
             "https://huggingface.co/mradermacher/{base}-GGUF/resolve/main/{base}.{q}.gguf"
         ));
     }
+    if base.starts_with("plamo-") {
+        return Some(format!(
+            "https://huggingface.co/pfnet/{base}-GGUF/resolve/main/{base}-{q}.gguf"
+        ));
+    }
+    // tencent/Hy-MT2-1.8B-GGUF, tencent/HY-MT1.5-7B-GGUF
+    if let Some(rest) = base.strip_prefix("hy-mt") {
+        let rest = rest.to_ascii_uppercase();
+        let family = if rest.starts_with('1') { "HY-MT" } else { "Hy-MT" };
+        let base = format!("{family}{rest}");
+        return Some(format!(
+            "https://huggingface.co/tencent/{base}-GGUF/resolve/main/{base}-{q}.gguf"
+        ));
+    }
     if base.starts_with("lfm2-") {
         let base = base.to_ascii_uppercase();
         let q = q.to_ascii_uppercase();
@@ -520,6 +534,23 @@ mod tests {
             Some(
                 "https://huggingface.co/LiquidAI/LFM2-350M-ENJP-MT-GGUF/resolve/main/LFM2-350M-ENJP-MT-Q5_K_M.gguf"
             )
+        );
+        t.model = "plamo-3-translate-2b-q4_k_m".into();
+        assert_eq!(
+            t.model_location().unwrap().1.as_deref(),
+            Some(
+                "https://huggingface.co/pfnet/plamo-3-translate-2b-GGUF/resolve/main/plamo-3-translate-2b-Q4_K_M.gguf"
+            )
+        );
+        t.model = "hy-mt2-1.8b-q4_k_m".into();
+        assert_eq!(
+            t.model_location().unwrap().1.as_deref(),
+            Some("https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/main/Hy-MT2-1.8B-Q4_K_M.gguf")
+        );
+        t.model = "hy-mt1.5-7b-q4_k_m".into();
+        assert_eq!(
+            t.model_location().unwrap().1.as_deref(),
+            Some("https://huggingface.co/tencent/HY-MT1.5-7B-GGUF/resolve/main/HY-MT1.5-7B-Q4_K_M.gguf")
         );
         t.model = "hf:someone/repo/sub/model.Q8_0.gguf".into();
         let (path, url) = t.model_location().unwrap();

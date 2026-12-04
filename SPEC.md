@@ -369,7 +369,28 @@ whisper_model = "small"             # 多言語モデル(既定: CPU 版は smal
 | `translategemma-4b-it-q4_k_m`(既定) | `mradermacher/translategemma-4b-it-GGUF` | 2.5GB | Google の翻訳専用モデル(Gemma 3 ベース、55 言語、任意の方向)。GPU 向け |
 | `translategemma-4b-it-<量子化>` | 同上 | | `q8_0`、`q5_k_m` など |
 | `lfm2-350m-enjp-mt-q5_k_m` | `LiquidAI/LFM2-350M-ENJP-MT-GGUF` | 260MB | 日本語⇔英語専用。CPU でも速い。短い挨拶などは不安定 |
+| `plamo-3-translate-2b-q4_k_m` | `pfnet/plamo-3-translate-2b-GGUF` | 1.8GB | PFN の翻訳専用モデル(53 言語)。下の比較で品質・速度とも最良。PLaMo Community License(個人・非商用は無償、商用は要登録) |
+| `hy-mt2-1.8b-q4_k_m` / `hy-mt1.5-1.8b-q4_k_m` / `hy-mt1.5-7b-q4_k_m` | `tencent/Hy-MT2-1.8B-GGUF` など | 1.1GB / 1.1GB / 4.6GB | Tencent の翻訳専用モデル(33 言語)。中国語に強い |
 | `hf:<owner>/<repo>/<file>.gguf` | 指定どおり | | 任意の GGUF。上の表に無いモデルは「それ以外」のプロンプトになる |
+
+#### 比較(2026-12、GTX 1650 / 16 スレッド CPU、Q4_K_M、貪欲デコード)
+
+通話・ゲームを想定した 26 文(日→英 10、英→日 10、中→日 3、韓→日 3)を `vvc --translate-bench` で翻訳し、自作の参照訳との chrF と 1 文の平均時間を測った。参照訳が 1 つだけなので chrF は目安(訳し方の好みで上下する)。
+
+| モデル | 日→英 | 英→日 | 中→日 | 韓→日 | Vulkan | CPU | VRAM |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| PLaMo 3 Translate 2B | **68** | **50** | 54 | **78** | 0.34s | 0.88s | 1.9GB |
+| HY-MT1.5 7B | 60 | 45 | 55 | 67 | 3.2s(16 層) | 4.5s | 2.7GB(一部) |
+| Qwen3-4B-Instruct-2507 | 61 | 40 | 49 | 49 | 0.69s | 2.4s | 3.0GB |
+| TranslateGemma 4B | 56 | 29 | 36 | 50 | 0.79s | 3.4s | 3.2GB |
+| Hy-MT2 1.8B | 48 | 41 | 51 | 42 | 0.40s | 1.1s | 1.5GB |
+| HY-MT1.5 1.8B | 48 | 42 | **64** | 43 | 0.44s | 1.1s | 1.5GB |
+| LFM2-350M-ENJP-MT | 55 | 36 | × | × | 0.11s | 0.73s | 0.4GB |
+
+- PLaMo は口語の訳(「聞こえてる？」「左後ろに誰かいるよ！」)が自然で、誤訳がほぼ無かった。
+- TranslateGemma は丁寧すぎる訳と誤訳(「アクションアイテム」→「取り締まるべき事項」など)が目立つ。
+- Qwen3 は英語が混ざる(「earlier にマイクが…」)ことがある。
+- LFM2 は日英専用なので中国語・韓国語は訳せない。
 
 ### 5.3 環境変数
 
