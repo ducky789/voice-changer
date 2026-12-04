@@ -1,2 +1,6 @@
 /target
 /result*
+
+# AQUEST packages (not redistributable)
+aqtk1_lnx_*.zip
+aqk2k_lnx_*.zip
