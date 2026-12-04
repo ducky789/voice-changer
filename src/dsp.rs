@@ -12,6 +12,15 @@ const PREROLL_MS: u32 = 300;
 /// Consecutive loud frames needed to start an utterance (rejects clicks
 /// and noise that briefly pokes above the threshold).
 const START_FRAMES: u32 = 3;
+/// Recent frame levels used to estimate the noise floor.
+const NOISE_WINDOW_MS: u32 = 5000;
+/// The noise floor is this quantile of the recent frame levels: speech
+/// always has short pauses, so the quietest tenth is background noise even
+/// while the user talks.
+const NOISE_QUANTILE: f64 = 0.1;
+/// Frames to observe before the first utterance may start with the
+/// automatic threshold (so noise at start-up is not taken for speech).
+const NOISE_WARMUP_FRAMES: usize = 10;
 
 pub fn rms_db(frame: &[f32]) -> f32 {
     if frame.is_empty() {
@@ -37,6 +46,10 @@ pub struct Vad {
     loud_run: u32,
     speech_frames: u32,
     silence_frames: u32,
+    /// Levels (dB) of the recent frames, for the noise floor.
+    levels: VecDeque<f32>,
+    levels_cap: usize,
+    threshold_db: f64,
 }
 
 impl Vad {
@@ -51,7 +64,28 @@ impl Vad {
             loud_run: 0,
             speech_frames: 0,
             silence_frames: 0,
+            levels: VecDeque::new(),
+            levels_cap: (NOISE_WINDOW_MS / FRAME_MS) as usize,
+            threshold_db: VadConfig::default().threshold_db,
         }
+    }
+
+    /// The threshold used for the last frame: `cfg.threshold_db`, or with
+    /// `cfg.auto_threshold` the noise floor plus `cfg.noise_margin_db` when
+    /// that is higher.
+    pub fn threshold_db(&self) -> f64 {
+        self.threshold_db
+    }
+
+    /// Estimated background noise level, once enough frames were seen.
+    pub fn noise_db(&self) -> Option<f64> {
+        if self.levels.len() < NOISE_WARMUP_FRAMES {
+            return None;
+        }
+        let mut sorted: Vec<f32> = self.levels.iter().copied().collect();
+        sorted.sort_by(f32::total_cmp);
+        let i = ((sorted.len() - 1) as f64 * NOISE_QUANTILE).round() as usize;
+        Some(sorted[i] as f64)
     }
 
     pub fn frame_len(&self) -> usize {
@@ -62,7 +96,8 @@ impl Vad {
         self.in_speech
     }
 
-    /// Drops any partial utterance and pre-roll.
+    /// Drops any partial utterance and pre-roll (the noise estimate is
+    /// kept).
     pub fn reset(&mut self) {
         self.preroll.clear();
         self.buf.clear();
@@ -73,7 +108,18 @@ impl Vad {
     }
 
     pub fn push_frame(&mut self, frame: &[f32], cfg: &VadConfig) -> Option<Vec<f32>> {
-        let loud = rms_db(frame) as f64 > cfg.threshold_db;
+        let level = rms_db(frame);
+        if self.levels.len() == self.levels_cap {
+            self.levels.pop_front();
+        }
+        self.levels.push_back(level);
+        let noise = self.noise_db();
+        self.threshold_db = match noise {
+            Some(n) if cfg.auto_threshold => cfg.threshold_db.max(n + cfg.noise_margin_db),
+            _ => cfg.threshold_db,
+        };
+        let warming_up = cfg.auto_threshold && noise.is_none();
+        let loud = level as f64 > self.threshold_db && !(warming_up && !self.in_speech);
         if !self.in_speech {
             self.preroll.extend(frame.iter().copied());
             let excess = self.preroll.len().saturating_sub(self.preroll_cap);
@@ -242,10 +288,87 @@ mod tests {
             .collect()
     }
 
+    fn manual() -> VadConfig {
+        VadConfig {
+            auto_threshold: false,
+            ..Default::default()
+        }
+    }
+
+    /// Deterministic white noise with RMS `rms`.
+    fn noise(sr: u32, ms: u32, rms: f32, seed: &mut u32) -> Vec<f32> {
+        let n = (sr * ms / 1000) as usize;
+        (0..n)
+            .map(|_| {
+                *seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+                // Uniform in [-1, 1) has RMS 1/sqrt(3).
+                rms * 3f32.sqrt() * ((*seed >> 8) as f32 / (1 << 23) as f32 - 1.0)
+            })
+            .collect()
+    }
+
+    fn add(a: &mut [f32], b: &[f32]) {
+        a.iter_mut().zip(b).for_each(|(x, y)| *x += y);
+    }
+
+    /// Speech-like bursts: 300 ms on, 100 ms off.
+    fn speech(sr: u32, ms: u32, amp: f32) -> Vec<f32> {
+        let mut s = Vec::new();
+        while s.len() < (sr * ms / 1000) as usize {
+            s.extend(tone(sr, 300, amp));
+            s.extend(vec![0.0; (sr / 10) as usize]);
+        }
+        s
+    }
+
+    #[test]
+    fn auto_threshold_follows_loud_noise() {
+        // -34 dB of background noise: above the -40 dB minimum, so a fixed
+        // threshold would never see the end of an utterance.
+        let sr = 16000;
+        let cfg = VadConfig::default();
+        let rms = 10f32.powf(-34.0 / 20.0);
+        let mut seed = 1;
+        let mut signal = noise(sr, 3000, rms, &mut seed);
+        let mut talk = speech(sr, 2000, 0.3);
+        add(&mut talk, &noise(sr, 2000, rms, &mut seed));
+        signal.extend(talk);
+        signal.extend(noise(sr, 2000, rms, &mut seed));
+
+        let mut vad = Vad::new(sr);
+        let out = feed(&mut vad, &signal, &cfg);
+        assert_eq!(out.len(), 1, "one utterance, no noise-only ones");
+        let secs = out[0].len() as f32 / sr as f32;
+        assert!((2.4..3.2).contains(&secs), "{secs}");
+        assert!(!vad.in_speech());
+        let noise = vad.noise_db().unwrap();
+        assert!((-36.0..-32.0).contains(&noise), "{noise}");
+        assert!((vad.threshold_db() - (noise + cfg.noise_margin_db)).abs() < 1e-6);
+
+        // The same input with the fixed threshold never ends an utterance
+        // except by the length limit.
+        let mut vad = Vad::new(sr);
+        let out = feed(&mut vad, &signal, &manual());
+        assert!(out.is_empty() || vad.in_speech());
+    }
+
+    #[test]
+    fn auto_threshold_keeps_the_minimum_in_quiet_rooms() {
+        let sr = 16000;
+        let cfg = VadConfig::default();
+        let mut vad = Vad::new(sr);
+        let mut seed = 7;
+        let mut signal = noise(sr, 1000, 10f32.powf(-70.0 / 20.0), &mut seed);
+        signal.extend(tone(sr, 1000, 0.05));
+        signal.extend(vec![0.0; sr as usize]);
+        assert_eq!(feed(&mut vad, &signal, &cfg).len(), 1);
+        assert_eq!(vad.threshold_db(), cfg.threshold_db);
+    }
+
     #[test]
     fn vad_detects_one_utterance() {
         let sr = 16000;
-        let cfg = VadConfig::default();
+        let cfg = manual();
         let mut vad = Vad::new(sr);
         let mut signal = vec![0.0; (sr / 2) as usize];
         signal.extend(tone(sr, 1000, 0.3));
@@ -260,7 +383,7 @@ mod tests {
     #[test]
     fn vad_drops_short_clicks() {
         let sr = 16000;
-        let cfg = VadConfig::default();
+        let cfg = manual();
         let mut vad = Vad::new(sr);
         let mut signal = tone(sr, 60, 0.5);
         signal.extend(vec![0.0; sr as usize]);
@@ -272,7 +395,7 @@ mod tests {
         let sr = 16000;
         let cfg = VadConfig {
             max_utterance_s: 3.0,
-            ..Default::default()
+            ..manual()
         };
         let mut vad = Vad::new(sr);
         let out = feed(&mut vad, &tone(sr, 7000, 0.3), &cfg);
@@ -282,7 +405,7 @@ mod tests {
     #[test]
     fn vad_ignores_isolated_noise_frames() {
         let sr = 16000;
-        let cfg = VadConfig::default();
+        let cfg = manual();
         let mut vad = Vad::new(sr);
         // 20 ms bursts every 60 ms never form 3 consecutive loud frames.
         let mut signal = Vec::new();
@@ -297,7 +420,7 @@ mod tests {
     #[test]
     fn vad_ignores_quiet_noise() {
         let sr = 16000;
-        let cfg = VadConfig::default();
+        let cfg = manual();
         let mut vad = Vad::new(sr);
         assert!(feed(&mut vad, &tone(sr, 2000, 0.001), &cfg).is_empty());
     }

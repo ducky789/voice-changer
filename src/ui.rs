@@ -281,7 +281,10 @@ fn bar(db: f32, width: usize, threshold: Option<f32>) -> Vec<Span<'static>> {
 }
 
 fn draw_meter(f: &mut Frame, app: &App, area: Rect) {
-    let threshold = app.config().vad.threshold_db as f32;
+    let vad = &app.config().vad;
+    let live = app.meters.vad_threshold();
+    let threshold = live.unwrap_or(vad.threshold_db as f32);
+    let auto = vad.auto_threshold;
     let inner = block("レベル", false).inner(area);
     f.render_widget(block("レベル", false), area);
     let [mic, out] =
@@ -296,11 +299,19 @@ fn draw_meter(f: &mut Frame, app: &App, area: Rect) {
     } else {
         Span::styled(" 待機 ", Style::new().dark_gray())
     };
-    let w = (mic.width as usize).saturating_sub(22).max(4);
+    let w = (mic.width as usize)
+        .saturating_sub(if auto { 42 } else { 22 })
+        .max(4);
     let mut spans = vec![Span::raw("マイク ")];
     spans.extend(bar(app.in_db, w, Some(threshold)));
     spans.push(Span::raw(format!(" {:>4.0}dB", app.in_db.max(-99.0))));
     spans.push(tail);
+    if auto && live.is_some() {
+        spans.push(Span::styled(
+            format!("しきい値 {threshold:.0}dB(自動)"),
+            Style::new().dark_gray(),
+        ));
+    }
     f.render_widget(Line::from(spans), mic);
 
     let w = (out.width as usize).saturating_sub(14).max(4);

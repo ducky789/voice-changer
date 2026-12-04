@@ -117,6 +117,26 @@ pub const PARAMS: &[ParamSpec] = &[
         fmt: |v| format!("{v:.0} dB"),
     },
     ParamSpec {
+        label: "自動しきい値",
+        min: 0.0,
+        max: 1.0,
+        step: 1.0,
+        default: 1.0,
+        get: |c| if c.vad.auto_threshold { 1.0 } else { 0.0 },
+        set: |c, v| c.vad.auto_threshold = v >= 0.5,
+        fmt: on_off,
+    },
+    ParamSpec {
+        label: "雑音との差",
+        min: 3.0,
+        max: 30.0,
+        step: 1.0,
+        default: 10.0,
+        get: |c| c.vad.noise_margin_db,
+        set: |c, v| c.vad.noise_margin_db = v,
+        fmt: |v| format!("{v:.0} dB"),
+    },
+    ParamSpec {
         label: "無音判定",
         min: 200.0,
         max: 2000.0,
@@ -385,7 +405,10 @@ impl App {
             audio::spawn_translate_init(self.cfg.clone(), self.events_tx.clone());
         }
         let (inp, out) = self.meters.take_peaks();
-        self.in_db = decay(self.in_db, dsp::peak_db(inp));
+        // While converting, show the level the VAD compares with its
+        // threshold (frame RMS); otherwise the input peak.
+        let level = self.meters.take_vad_level().unwrap_or(dsp::peak_db(inp));
+        self.in_db = decay(self.in_db, level);
         self.out_db = decay(self.out_db, dsp::peak_db(out));
     }
 

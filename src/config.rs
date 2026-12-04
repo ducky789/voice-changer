@@ -30,7 +30,13 @@ impl Default for VoiceParams {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct VadConfig {
+    /// Level above which a frame counts as speech. With `auto_threshold`
+    /// this is the minimum.
     pub threshold_db: f64,
+    /// Raise the threshold to the measured background noise plus
+    /// `noise_margin_db`.
+    pub auto_threshold: bool,
+    pub noise_margin_db: f64,
     pub silence_ms: u32,
     pub min_speech_ms: u32,
     pub max_utterance_s: f64,
@@ -41,6 +47,8 @@ impl Default for VadConfig {
     fn default() -> Self {
         Self {
             threshold_db: -40.0,
+            auto_threshold: true,
+            noise_margin_db: 10.0,
             silence_ms: 600,
             min_speech_ms: 250,
             max_utterance_s: 15.0,
@@ -221,7 +229,11 @@ fn gguf_model_url(name: &str) -> Option<String> {
     // tencent/Hy-MT2-1.8B-GGUF, tencent/HY-MT1.5-7B-GGUF
     if let Some(rest) = base.strip_prefix("hy-mt") {
         let rest = rest.to_ascii_uppercase();
-        let family = if rest.starts_with('1') { "HY-MT" } else { "Hy-MT" };
+        let family = if rest.starts_with('1') {
+            "HY-MT"
+        } else {
+            "Hy-MT"
+        };
         let base = format!("{family}{rest}");
         return Some(format!(
             "https://huggingface.co/tencent/{base}-GGUF/resolve/main/{base}-{q}.gguf"
@@ -549,12 +561,16 @@ mod tests {
         t.model = "hy-mt2-1.8b-q4_k_m".into();
         assert_eq!(
             t.model_location().unwrap().1.as_deref(),
-            Some("https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/main/Hy-MT2-1.8B-Q4_K_M.gguf")
+            Some(
+                "https://huggingface.co/tencent/Hy-MT2-1.8B-GGUF/resolve/main/Hy-MT2-1.8B-Q4_K_M.gguf"
+            )
         );
         t.model = "hy-mt1.5-7b-q4_k_m".into();
         assert_eq!(
             t.model_location().unwrap().1.as_deref(),
-            Some("https://huggingface.co/tencent/HY-MT1.5-7B-GGUF/resolve/main/HY-MT1.5-7B-Q4_K_M.gguf")
+            Some(
+                "https://huggingface.co/tencent/HY-MT1.5-7B-GGUF/resolve/main/HY-MT1.5-7B-Q4_K_M.gguf"
+            )
         );
         t.model = "hf:someone/repo/sub/model.Q8_0.gguf".into();
         let (path, url) = t.model_location().unwrap();

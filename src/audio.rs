@@ -54,6 +54,10 @@ pub enum Event {
 pub struct Meters {
     in_peak: AtomicU32,
     out_peak: AtomicU32,
+    /// Loudest frame RMS (linear) the VAD saw since the last UI read.
+    vad_rms: AtomicU32,
+    /// The VAD threshold in dB (f32 bits; 0 = not running).
+    vad_threshold: AtomicU32,
     pub vad_active: AtomicBool,
     pub playing: AtomicBool,
     /// Utterances waiting for recognition or synthesis.
@@ -70,6 +74,22 @@ impl Meters {
     /// Records the peak of a block of captured audio.
     pub fn record_input_peak(&self, peak: f32) {
         Self::store_max(&self.in_peak, peak);
+    }
+
+    /// Returns and resets the loudest VAD frame level (dB RMS, the value
+    /// compared with the threshold) since the last call.
+    pub fn take_vad_level(&self) -> Option<f32> {
+        let bits = self.vad_rms.swap(0, Ordering::Relaxed);
+        (self.vad_threshold.load(Ordering::Relaxed) != 0)
+            .then(|| 20.0 * f32::from_bits(bits).max(1e-6).log10())
+    }
+
+    /// The threshold the VAD currently uses, while it runs.
+    pub fn vad_threshold(&self) -> Option<f32> {
+        match self.vad_threshold.load(Ordering::Relaxed) {
+            0 => None,
+            bits => Some(f32::from_bits(bits)),
+        }
     }
 
     /// Returns and resets the input / output peaks since the last call.
@@ -421,7 +441,12 @@ pub(crate) fn spawn_vad(
                 continue;
             }
 
-            if let Some(utterance) = vad.push_frame(&frame, &vad_cfg) {
+            let utterance = vad.push_frame(&frame, &vad_cfg);
+            Meters::store_max(&meters.vad_rms, 10f32.powf(dsp::rms_db(&frame) / 20.0));
+            meters
+                .vad_threshold
+                .store((vad.threshold_db() as f32).to_bits(), Ordering::Relaxed);
+            if let Some(utterance) = utterance {
                 meters.pending.fetch_add(1, Ordering::Relaxed);
                 let resampled = dsp::resample(&utterance, rate, engines::WHISPER_SAMPLE_RATE);
                 if stt_tx.send(resampled).is_err() {
@@ -431,6 +456,7 @@ pub(crate) fn spawn_vad(
             meters.vad_active.store(vad.in_speech(), Ordering::Relaxed);
         }
         meters.vad_active.store(false, Ordering::Relaxed);
+        meters.vad_threshold.store(0, Ordering::Relaxed);
     });
 }
 
