@@ -91,7 +91,16 @@ pub struct ListenConfig {
     /// any other node name = that capture source (e.g. a phone line input).
     pub source: String,
     /// Multilingual whisper model (name or `.bin` path).
+    #[serde(skip_serializing_if = "is_default_listen_whisper_model")]
     pub whisper_model: String,
+}
+
+fn is_default_whisper_model(m: &str) -> bool {
+    m == DEFAULT_WHISPER_MODEL
+}
+
+fn is_default_listen_whisper_model(m: &str) -> bool {
+    m == DEFAULT_LISTEN_WHISPER_MODEL
 }
 
 impl Default for ListenConfig {
@@ -273,7 +282,10 @@ pub struct Config {
     pub voicevox_cpu_threads: u16,
     /// whisper.cpp ggml model: a name such as `small` or
     /// `kotoba-whisper-v2.0-q5_0` (downloaded into the
-    /// cache directory on first use) or a path to a `.bin` file.
+    /// cache directory on first use) or a path to a `.bin` file. Not
+    /// written to the file while it is the build's default, so that a
+    /// saved config follows the default of the build that reads it.
+    #[serde(skip_serializing_if = "is_default_whisper_model")]
     pub whisper_model: String,
     /// whisper inference threads; 0 = automatic.
     pub whisper_threads: u16,
@@ -413,11 +425,36 @@ impl Config {
         ))
     }
 
-    /// True when `text` should be discarded as a known whisper hallucination.
+    /// True when `text` should be discarded as a known whisper
+    /// hallucination: it contains one of `HALLUCINATIONS`, or it is one of
+    /// `ignore_phrases` (punctuation, symbols and spaces aside).
     pub fn is_ignored(&self, text: &str) -> bool {
-        let t = text.trim();
-        t.is_empty() || self.ignore_phrases.iter().any(|p| p.trim() == t)
+        let t = normalize_phrase(text);
+        t.is_empty()
+            || HALLUCINATIONS.iter().any(|h| t.contains(h))
+            || self.ignore_phrases.iter().any(|p| normalize_phrase(p) == t)
     }
+}
+
+/// Phrases that whisper makes up from silence or noise (it learned them
+/// from the end of videos). Nobody says them in a call, so any recognized
+/// text containing one is dropped.
+const HALLUCINATIONS: &[&str] = &[
+    "ご視聴ありがとう",
+    "ご視聴いただきありがとう",
+    "ご覧いただきありがとう",
+    "チャンネル登録",
+    "高評価",
+    "次回もお楽しみに",
+    "字幕作成",
+    "字幕提供",
+];
+
+/// Drops whitespace, punctuation and symbols for phrase matching.
+fn normalize_phrase(text: &str) -> String {
+    text.chars()
+        .filter(|c| c.is_alphanumeric() && !c.is_whitespace())
+        .collect()
 }
 
 /// Where whisper model `name` (a model name or a `.bin` path) lives, and the
@@ -593,6 +630,10 @@ mod tests {
         let c = Config::default();
         assert!(c.is_ignored("  "));
         assert!(c.is_ignored("ご視聴ありがとうございました"));
+        assert!(c.is_ignored("ご視聴ありがとうございます! ではまた!"));
+        assert!(c.is_ignored("チャンネル登録よろしくね。"));
+        assert!(c.is_ignored("。"));
+        assert!(!c.is_ignored("ではまた明日"));
         assert!(!c.is_ignored("こんにちは"));
     }
 }

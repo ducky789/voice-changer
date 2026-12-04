@@ -220,6 +220,9 @@ impl Whisper {
     }
 }
 
+/// Segments with a higher no-speech probability are dropped.
+const NO_SPEECH_PROB: f32 = 0.6;
+
 fn transcribe_with(
     state: &mut WhisperState,
     samples_16k: &[f32],
@@ -259,8 +262,11 @@ fn transcribe_with(
     state
         .full(params, input)
         .map_err(|e| anyhow!("whisper inference failed: {e}"))?;
+    // Segments whisper itself rates as probably not speech are where it
+    // makes up text from noise ("ご視聴ありがとうございました").
     let text: String = state
         .as_iter()
+        .filter(|seg| seg.no_speech_probability() < NO_SPEECH_PROB)
         .map(|seg| seg.to_string())
         .collect::<Vec<_>>()
         .join("\n");
