@@ -68,6 +68,29 @@ pub struct RecentAudio {
     pub rate: u32,
 }
 
+/// Recognized text is compared with what played this recently.
+const ECHO_WINDOW: Duration = Duration::from_secs(20);
+/// Share of the recognized text found in a played text that makes it an
+/// echo.
+const ECHO_OVERLAP: f32 = 0.6;
+
+/// Share of the character pairs of `heard` (punctuation and spaces aside)
+/// that also occur in `played`.
+fn echo_overlap(heard: &str, played: &str) -> f32 {
+    let norm = |s: &str| -> Vec<char> { s.chars().filter(|c| c.is_alphanumeric()).collect() };
+    let (h, p) = (norm(heard), norm(played));
+    if h.len() < 2 {
+        return 0.0;
+    }
+    let pairs: std::collections::HashSet<(char, char)> =
+        p.windows(2).map(|w| (w[0], w[1])).collect();
+    let found = h
+        .windows(2)
+        .filter(|w| pairs.contains(&(w[0], w[1])))
+        .count();
+    found as f32 / (h.len() - 1) as f32
+}
+
 /// Samples kept for the spectrum view (enough for one FFT window).
 const RECENT_SAMPLES: usize = 8192;
 
@@ -92,6 +115,8 @@ pub struct Meters {
     /// Input frames that hit full scale (distorted, which ruins
     /// recognition).
     pub clipped_frames: AtomicU64,
+    /// Texts that started playing recently (echo check).
+    spoken: Mutex<VecDeque<(Instant, String)>>,
     /// The latest input samples (spectrum view).
     pub recent: Mutex<RecentAudio>,
     /// The latest output samples, as played (spectrum view).
@@ -107,6 +132,22 @@ impl Meters {
         let _ = cell.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
             (value > f32::from_bits(old)).then_some(value.to_bits())
         });
+    }
+
+    fn record_spoken(&self, text: &str) {
+        let mut spoken = self.spoken.lock().unwrap();
+        spoken.retain(|(at, _)| at.elapsed() < ECHO_WINDOW);
+        spoken.push_back((Instant::now(), text.to_string()));
+    }
+
+    /// Whether recognized `text` is the synthesized voice itself, picked
+    /// up by the microphone (from speakers) rather than the user.
+    fn is_echo(&self, text: &str) -> bool {
+        let spoken = self.spoken.lock().unwrap();
+        spoken
+            .iter()
+            .filter(|(at, _)| at.elapsed() < ECHO_WINDOW)
+            .any(|(_, s)| echo_overlap(text, s) >= ECHO_OVERLAP)
     }
 
     fn push_recent(&self, frame: &[f32], rate: u32) {
@@ -609,6 +650,14 @@ fn spawn_stt(
             if snapshot.is_ignored(&text) {
                 continue;
             }
+            if meters.is_echo(&text) {
+                // To the log file only.
+                eprintln!(
+                    "{} [エコー] 読み上げた声を拾ったので捨てました: {text}",
+                    chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+                );
+                continue;
+            }
             let id = next_utterance_id();
             let _ = events.send(Event::Recognized {
                 id,
@@ -663,6 +712,7 @@ fn spawn_tts(
                 }
                 if !started {
                     started = true;
+                    meters.record_spoken(text);
                     let _ = events.send(Event::Spoken {
                         id: job.id,
                         text: text.to_string(),
@@ -860,4 +910,26 @@ pub fn spawn_whisper_init(cfg: Arc<Mutex<Config>>, events: Sender<Event>) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn echo_of_the_played_text() {
+        let played = "明日の打ち合わせは午後3時からでよろしいですか";
+        assert!(echo_overlap("明日の打ち合わせは午後3時からでよろしいですか。", played) > 0.9);
+        assert!(echo_overlap("打ち合わせは午後3時から", played) > 0.9);
+        assert!(echo_overlap("了解です、それで大丈夫です", played) < 0.3);
+        assert_eq!(echo_overlap("あ", played), 0.0);
+    }
+
+    #[test]
+    fn recent_spoken_text_is_an_echo() {
+        let m = Meters::default();
+        m.record_spoken("今日はいい天気ですね");
+        assert!(m.is_echo("今日はいい天気ですね。"));
+        assert!(!m.is_echo("画面を共有してもらえますか"));
+    }
 }

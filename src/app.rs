@@ -216,7 +216,7 @@ pub const PARAMS: &[ParamSpec] = &[
         min: 0.0,
         max: 1.0,
         step: 1.0,
-        default: 1.0,
+        default: 0.0,
         get: |c| if c.vad.half_duplex { 1.0 } else { 0.0 },
         set: |c, v| c.vad.half_duplex = v >= 0.5,
         fmt: on_off,

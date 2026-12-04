@@ -56,7 +56,7 @@ impl Default for VadConfig {
             silence_ms: 400,
             min_speech_ms: 250,
             max_utterance_s: 15.0,
-            half_duplex: true,
+            half_duplex: false,
         }
     }
 }
