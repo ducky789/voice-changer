@@ -175,6 +175,7 @@ impl Drop for Irodori {
 
 impl Irodori {
     fn open(api: &'static Api, cfg: &IrodoriConfig, progress: &dyn Fn(String)) -> Result<Self> {
+        check_reference(cfg)?;
         let (model, codec) = model_files(cfg, progress)?;
         progress(format!("Irodori-TTS を読み込んでいます: {}", model.display()));
         let threads = match cfg.threads {
@@ -258,7 +259,11 @@ impl Irodori {
             if let Some(reference) = &cfg.reference {
                 let path = cstring(reference)?;
                 if (this.api.set_voice)(session, path.as_ptr(), std::ptr::null()) != 0 {
-                    bail!("failed to use {} as the reference voice", reference.display());
+                    bail!(
+                        "failed to use {} as the reference voice (it must be a WAV file, and the codec \
+                         must contain the DAC-VAE encoder; run with VVCHANGER_DEBUG_IRODORI=1 for details)",
+                        reference.display()
+                    );
                 }
             }
             (this.api.set_tts_steps)(session, cfg.steps.max(1) as c_int);
@@ -386,6 +391,32 @@ fn sentences(text: &str) -> Vec<String> {
     out
 }
 
+/// Rejects a reference voice the configured model cannot use, before the
+/// model is downloaded or loaded. The VoiceDesign GGUFs are published with
+/// a decoder-only codec, so cloning fails there; the voice is described
+/// with `instruct` instead. A custom `codec` is left to CrispASR to judge.
+fn check_reference(cfg: &IrodoriConfig) -> Result<()> {
+    let Some(reference) = &cfg.reference else {
+        return Ok(());
+    };
+    if cfg.codec.is_none() {
+        if let Some(m) = model_info(&cfg.model).filter(|m| m.voice_design) {
+            let alt = MODELS.iter().find(|m| !m.voice_design).map_or("", |m| m.name);
+            bail!(
+                "the {} model cannot use a reference voice ({}): its codec has no encoder. \
+                 Set irodori.model = \"{alt}\" to imitate the reference, or remove \
+                 irodori.reference and describe the voice with irodori.instruct",
+                m.name,
+                reference.display()
+            );
+        }
+    }
+    if !reference.is_file() {
+        bail!("the reference voice {} does not exist", reference.display());
+    }
+    Ok(())
+}
+
 /// Display label of the configured voice.
 pub fn voice_label(cfg: &IrodoriConfig) -> String {
     let model = model_info(&cfg.model).map_or("custom", |m| m.label);
@@ -399,6 +430,27 @@ pub fn voice_label(cfg: &IrodoriConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reference_rejected_for_voice_design() {
+        let wav = std::env::temp_dir().join("vvc-irodori-ref-test.wav");
+        std::fs::write(&wav, b"").unwrap();
+        let mut cfg = IrodoriConfig {
+            model: "600m-v3-voicedesign".into(),
+            reference: Some(wav.clone()),
+            ..Default::default()
+        };
+        let err = check_reference(&cfg).unwrap_err().to_string();
+        assert!(err.contains("500m-v3"), "{err}");
+        cfg.model = "500m-v3".into();
+        assert!(check_reference(&cfg).is_ok());
+        cfg.reference = Some(wav.with_extension("missing"));
+        assert!(check_reference(&cfg).is_err());
+        cfg.reference = None;
+        cfg.model = "600m-v3-voicedesign".into();
+        assert!(check_reference(&cfg).is_ok());
+        std::fs::remove_file(wav).ok();
+    }
 
     #[test]
     fn sentences_split_and_merge() {
