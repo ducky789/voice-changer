@@ -22,6 +22,7 @@ use crate::dsp;
 /// The voices, with labels.
 pub const VOICES: &[(&str, &str)] = &[
     ("f1", "女性1"),
+    ("y1", "ゆっくり風"),
     ("f2", "女性2(高め)"),
     ("m1", "男性1"),
     ("m2", "男性2(低め)"),
@@ -65,6 +66,12 @@ struct Voice {
     tilt: f32,
     /// Random period-to-period F0 variation (fraction).
     jitter: f32,
+    /// Speaking rate factor (1 = the rule durations).
+    tempo: f32,
+    /// Band limit of the output (Hz), like a narrowband synthesizer.
+    band_hz: Option<f32>,
+    /// Scale of the frication and burst noise.
+    fric_gain: f32,
 }
 
 fn voice(name: &str) -> Voice {
@@ -76,6 +83,9 @@ fn voice(name: &str) -> Voice {
         breath: 0.04,
         tilt: 0.2,
         jitter: 0.004,
+        tempo: 1.0,
+        band_hz: None,
+        fric_gain: 1.0,
     };
     match name {
         "f2" => Voice {
@@ -113,6 +123,22 @@ fn voice(name: &str) -> Voice {
             breath: 0.0,
             tilt: 0.45,
             jitter: 0.0,
+            ..base
+        },
+        // Tuned to the coarse statistics of the classic "ゆっくり" female
+        // voice: higher and a little wider pitch, faster, dark and band
+        // limited to telephone quality, steady (no jitter).
+        "y1" => Voice {
+            f0: 232.0,
+            formant_scale: 1.12,
+            range_st: 6.0,
+            breath: 0.0,
+            tilt: 0.75,
+            jitter: 0.0,
+            tempo: 1.15,
+            band_hz: Some(3600.0),
+            fric_gain: 0.35,
+            ..base
         },
         _ => base,
     }
@@ -635,11 +661,13 @@ fn tracks(segs: &[Seg], pitches: &[f32], v: &Voice, f0_base: f32) -> Tracks {
             t.ah.push(s.p.ah);
             t.af.push(s.p.af);
             let fscale = 1.0 + (v.formant_scale - 1.0) * 0.5;
-            t.ff.push(if s.p.ff > 0.0 {
+            let ff = if s.p.ff > 0.0 {
                 s.p.ff * fscale
             } else {
                 4000.0
-            });
+            };
+            // Keep the frication inside the band so that s and sh survive.
+            t.ff.push(v.band_hz.map_or(ff, |b| ff.min(b * 0.85)));
             t.bf.push(if s.p.bf > 0.0 { s.p.bf } else { 2000.0 });
             t.f0.push(f0_base * 2f32.powf(st / 12.0));
         }
@@ -714,7 +742,7 @@ fn render(t: &Tracks, v: &Voice) -> Vec<f32> {
             }
             let fn_ = noise.next();
             let band = fric[0].process(fn_);
-            let f = fric[1].process(band) * af;
+            let f = fric[1].process(band) * af * v.fric_gain;
             let s = y * 0.12 + f;
             // DC blocker.
             let o = s - hp.0 + 0.995 * hp.1;
@@ -731,12 +759,18 @@ pub fn synthesize_phrases(phrases: &[Phrase], voice_name: &str, params: &VoicePa
         return Vec::new();
     }
     let v = voice(voice_name);
-    let segs = segments(phrases, params.speed_scale as f32);
+    let segs = segments(phrases, params.speed_scale as f32 * v.tempo);
     let pitches = mora_pitches(phrases, v.range_st * params.intonation_scale as f32);
     // pitch_scale (-0.15..0.15 in VOICEVOX) as up to ±6 semitones.
     let f0_base = v.f0 * 2f32.powf(params.pitch_scale as f32 * 40.0 / 12.0);
     let t = tracks(&segs, &pitches, &v, f0_base);
     let mut out = render(&t, &v);
+    if let Some(band) = v.band_hz {
+        let mut lp1 = dsp::Biquad::lowpass(RATE as f32, band, 0.541);
+        let mut lp2 = dsp::Biquad::lowpass(RATE as f32, band, 1.307);
+        out.iter_mut()
+            .for_each(|s| *s = lp2.process(lp1.process(*s)));
+    }
     let peak = out.iter().fold(0.0f32, |m, s| m.max(s.abs()));
     if peak > 0.0 {
         let gain = 0.8 / peak * params.volume_scale as f32;

@@ -224,7 +224,7 @@ impl SpectrumAnalyzer {
 }
 
 /// RBJ biquad low-pass filter.
-struct Biquad {
+pub(crate) struct Biquad {
     b0: f32,
     b1: f32,
     b2: f32,
@@ -235,7 +235,7 @@ struct Biquad {
 }
 
 impl Biquad {
-    fn lowpass(sample_rate: f32, cutoff: f32, q: f32) -> Self {
+    pub(crate) fn lowpass(sample_rate: f32, cutoff: f32, q: f32) -> Self {
         let w0 = 2.0 * std::f32::consts::PI * cutoff / sample_rate;
         let alpha = w0.sin() / (2.0 * q);
         let cos = w0.cos();
@@ -251,7 +251,7 @@ impl Biquad {
         }
     }
 
-    fn process(&mut self, x: f32) -> f32 {
+    pub(crate) fn process(&mut self, x: f32) -> f32 {
         let y = self.b0 * x + self.z1;
         self.z1 = self.b1 * x - self.a1 * y + self.z2;
         self.z2 = self.b2 * x - self.a2 * y;

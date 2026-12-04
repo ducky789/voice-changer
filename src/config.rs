@@ -139,7 +139,7 @@ pub struct FormantConfig {
 
 impl Default for FormantConfig {
     fn default() -> Self {
-        Self { voice: "f1".into() }
+        Self { voice: "y1".into() }
     }
 }
 
