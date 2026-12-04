@@ -191,12 +191,22 @@ fn say(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<()>
         styles.len(),
         started.elapsed()
     );
+    // Warm up (the first synthesis of a voice loads it), then synthesize
+    // in pieces as the TUI does.
+    engines::synthesize(config, "あ", config.style_id, RATE)?;
     let started = std::time::Instant::now();
-    let samples = engines::synthesize(config, text, config.style_id, RATE)?;
+    let mut samples = Vec::new();
+    let mut first = None;
+    engines::synthesize_chunks(config, text, config.style_id, RATE, &mut |chunk| {
+        first.get_or_insert(started.elapsed());
+        samples.extend(chunk);
+        true
+    })?;
     eprintln!(
-        "{label}: {:.2}s of audio in {:.2?}",
+        "{label}: {:.2}s of audio in {:.2?} (first piece after {:.2?})",
         samples.len() as f32 / RATE as f32,
-        started.elapsed()
+        started.elapsed(),
+        first.unwrap_or_default()
     );
     if let Some(path) = wav {
         std::fs::write(path, dsp::encode_wav_i16(&samples, RATE)?)?;
