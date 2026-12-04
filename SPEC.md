@@ -117,6 +117,24 @@ VOICEVOX は日本語しか読めないので、翻訳した英語は **Kokoro-8
 - 初期化に失敗したらその結果を覚えておき、再起動するまで再試行しない。
 - 話速(`voice.speed_scale`)と音量(`voice.volume_scale`)は VOICEVOX と共通。
 
+### 2.4.1 CrispASR(Irodori-TTS)の組み込み
+
+日本語の読み上げに **Irodori-TTS**(Aratako、MIT、flow matching の DiT + DAC-VAE、48kHz)も選べる。Python 版は使わず、ggml で実装した **CrispASR**(MIT)の C ABI(`include/crispasr_session.h`)を `dlopen` で読み込む(`src/irodori.rs`)。
+
+- CrispASR は nixpkgs に無いので flake でビルドする(`nix/crispasr.nix`、v0.8.55、CPU / CUDA / Vulkan)。`libcrispasr.so` だけを使う。
+- CrispASR は独自の ggml を持つ。そのままだと llama.cpp の ggml と soname(`libggml.so.*`)が重なり、後から読む側に先に読んだ方が渡されるので、ビルド後に `libcrispasr-ggml*.so` へ改名する。
+- Vulkan では `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT`(整数ドット積のカーネルを使わない。GTX 1650 では、テキストが 9 トークン以上になると DiT の出力が NaN になり無音だった)と `CRISPASR_IRODORI_CODEC_GPU`(コーデックも GPU で動かす。CPU より約 3 倍速い)を、CrispASR が GPU を初期化する間だけ設定する。whisper の ggml がこれを読まないよう、両者の GPU 初期化はロックで排他にする。
+- モデルは名前で指定し、初回に Hugging Face(`cstr/irodori-tts-voicedesign-GGUF` / `cstr/irodori-tts-GGUF`)から Q4_K の GGUF とそのモデル用の DAC-VAE コーデックを取得する。
+
+| 名前 | 内容 |
+| --- | --- |
+| `600m-v3-voicedesign`(既定) | 600M VoiceDesign。声を文章で指定する(`irodori.instruct`) |
+| `500m-v3` | 500M。参照音声が無いと声は乱数の種で決まる |
+
+- 参照音声(`irodori.reference`、5〜15 秒の WAV)を指定すると、その声に似せる。使う権利のある声だけを使うこと。
+- 乱数の種(`irodori.seed`)を固定して、発話ごとに声が変わらないようにする。
+- CrispASR は出力に電子透かしを入れる(ライブラリの既定のまま)。
+
 ### 2.5 スレッド
 
 | スレッド | 役割 |
@@ -198,6 +216,14 @@ VOICEVOX は日本語しか読めないので、翻訳した英語は **Kokoro-8
 | 午後三時からでよろしいですか。 | どうぞサンジーからでよろしいですか |
 
 文頭の「が行」、「ぎゅ」などの拗音、男性の声では軟口蓋音(か行・が行)が別の音に聞こえやすい。
+
+### 3.3.2 Irodori-TTS
+
+設定 `tts_engine = "irodori"`(TUI の「合成エンジン」で「Irodori-TTS」)で、Irodori-TTS(2.4.1)で読み上げる。発話全体を一度に合成し、出力デバイスのレートにリサンプリングして `voice.volume_scale` をかける。話速・音高・抑揚の設定は効かない。翻訳して話すときは Kokoro のまま。
+
+- 起動時と、エンジンやモデルを切り替えたときに、裏でモデルを読み込む(初回はダウンロード)。
+- `irodori.steps`(TUI の「Irodoriステップ」)は flow matching の段数。モデルの既定は 40 だが、遅さはほとんどコーデックと文の長さで決まり、16 でも聞き取りやすさは変わらなかった。
+- `vvc --say TEXT --tts-engine irodori [--wav out.wav]` で試せる。`VVCHANGER_DEBUG_IRODORI=1` で CrispASR のログを出す。
 
 ### 3.4 ボイス
 
@@ -348,6 +374,9 @@ Kokoro: 3.65 秒の英語を CPU で約 1.2 秒(初回の読み込みは約 0.9 
 | 無音判定 | `vad.silence_ms` | 200〜2000 ms | 50 | 300 ms |
 | 最短発話 | `vad.min_speech_ms` | 100〜1000 ms | 50 | 250 ms |
 | 最長発話 | `vad.max_utterance_s` | 3〜30 s | 1 | 15 s |
+| 合成エンジン | `tts_engine` | VOICEVOX / 内蔵(フォルマント) / Irodori-TTS | — | VOICEVOX |
+| Irodoriモデル | `irodori.model` | 600M VoiceDesign / 500M | — | 600M VoiceDesign |
+| Irodoriステップ | `irodori.steps` | 2〜40 | 2 | 16 |
 | 翻訳して話す | `translate.enabled` | オン / オフ | — | オフ |
 | 英語ボイス | `foreign_tts.speaker` | Kokoro の 11 声 | 1 | Bella (US, female) |
 
@@ -365,7 +394,7 @@ whisper_model = "small"             # モデル名、または .bin ファイル
                                     # 既定のままなら保存時に書き出さない(ビルドの既定に従う)
 whisper_threads = 0                 # 0 = 自動
 whisper_short_window = true         # 認識の窓を 15 秒にして約 2 倍速くする
-tts_engine = "voicevox"             # "voicevox" または "formant"(3.3.1)
+tts_engine = "voicevox"             # "voicevox"、"formant"(3.3.1)または "irodori"(3.3.2)
 whisper_use_gpu = true              # GPU 版のとき GPU を使う
 whisper_gpu_device = 0              # GPU が複数あるときの番号
 whisper_flash_attn = true           # 既定: GPU 版はオン、CPU 版はオフ(CPU では遅くなる)
@@ -375,6 +404,20 @@ ignore_phrases = ["ご視聴ありがとうございました", "チャンネル
 
 [formant]
 voice = "y1"                        # 内蔵合成の声: y1 f1 f2 m1 m2 c1 r1(3.3.1)
+
+[irodori]
+# crispasr_dir = "/path/to/crispasr"  # 省略時は $VVCHANGER_CRISPASR
+model = "600m-v3-voicedesign"       # "600m-v3-voicedesign"、"500m-v3"、または .gguf のパス(そのときは codec も指定)
+# codec = "/path/to/dacvae.gguf"     # 省略時はモデルと一緒に公開されているもの
+instruct = "若い女性の声。明るく、はっきりと自然に話している。"   # VoiceDesign: 声の説明
+# reference = "/path/to/voice.wav"   # この声に似せる(5〜15 秒、使う権利のある声だけ)
+steps = 16                          # flow matching の段数(モデルの既定は 40)
+seed = 1                            # 固定すると声が発話ごとに変わらない
+use_gpu = true
+gpu_int_dot = false                 # Vulkan の整数ドット積カーネルを使う(GTX 1650 では長めの文が無音になった)
+codec_gpu = true                    # コーデックも GPU で動かす
+gpu_backend = ""                    # "vulkan" / "cuda"、空 = 自動
+threads = 0
 
 [voice]
 speed_scale = 1.0
@@ -470,6 +513,8 @@ whisper_model = "small"             # 多言語モデル(既定: CPU 版は smal
 | `VVCHANGER_LLAMA_CPP` | llama.cpp のディレクトリ(`lib/libllama.so`)。設定ファイルが優先 |
 | `VVCHANGER_SHERPA_ONNX` | sherpa-onnx のディレクトリ(`lib/libsherpa-onnx-c-api.so`)。設定ファイルが優先 |
 | `VVCHANGER_KOKORO` | Kokoro のモデルのディレクトリ。設定ファイルが優先 |
+| `VVCHANGER_CRISPASR` | CrispASR のディレクトリ(`lib/libcrispasr.so`)。設定ファイルが優先 |
+| `VVCHANGER_DEBUG_IRODORI` | 1 か 2 で CrispASR(Irodori)のログを標準エラー出力に出す |
 | `VVCHANGER_LLAMA_INCLUDE` / `VVCHANGER_SHERPA_INCLUDE` | ビルド時: `llama.h` / `sherpa-onnx/c-api/c-api.h` のあるディレクトリ(構造体の生成に使う) |
 | `VVCHANGER_DUMP_DIR` | 指定すると、whisper に渡した発話を WAV で保存する(デバッグ用) |
 | `GGML_*` | ビルド時に whisper.cpp の CMake 設定として渡される |
@@ -515,10 +560,11 @@ vvc [OPTIONS]
 | 出力 | 内容 |
 | --- | --- |
 | `packages.<system>.vvchanger` | `vvc` 本体(whisper.cpp 組み込み。VOICEVOX CORE・llama.cpp・sherpa-onnx は含まない) |
-| `packages.<system>.vvchanger-full`(= `default`) | VOICEVOX CORE、Open JTalk 辞書、llama.cpp(CPU)、sherpa-onnx、Kokoro の場所を設定したラッパー付き |
+| `packages.<system>.vvchanger-full`(= `default`) | VOICEVOX CORE、Open JTalk 辞書、llama.cpp(CPU)、sherpa-onnx、Kokoro、CrispASR の場所を設定したラッパー付き |
 | `packages.<system>.vvchanger-cuda` | whisper と llama.cpp(`llama-cpp-cuda`)を NVIDIA GPU(CUDA)で動かす版 |
 | `packages.<system>.vvchanger-vulkan` | whisper と llama.cpp(`llama-cpp-vulkan`)を Vulkan で動かす版(NVIDIA / AMD / Intel) |
 | `packages.<system>.kokoro-en` | Kokoro-82M v0.19(英語)の sherpa-onnx 用モデル |
+| `packages.<system>.crispasr` / `crispasr-cuda` / `crispasr-vulkan` | Irodori-TTS を動かす CrispASR(2.4.1)。各ラッパーは同じ GPU 方式のものを使う |
 | `packages.<system>.vvchanger-cuda-unwrapped` / `vvchanger-vulkan-unwrapped` | 上の 2 つの VOICEVOX CORE 無し版 |
 | `packages.<system>.open-jtalk-dict` | Open JTalk 辞書 1.11 |
 | `apps.<system>.default` / `cuda` / `vulkan` | `nix run .`、`nix run .#cuda`、`nix run .#vulkan` で起動 |

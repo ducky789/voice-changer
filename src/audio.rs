@@ -701,13 +701,22 @@ fn synthesize_job(
     play: &mut Player<'_>,
 ) -> Result<()> {
     let tc = &cfg.translate;
-    if (!tc.enabled || tc.target == cfg.language)
-        && cfg.tts_engine == crate::config::TtsEngine::Formant
-    {
-        let samples = crate::formant::synthesize(cfg, text, rate)?;
-        let voice = format!("内蔵 {}", crate::formant::voice_label(&cfg.formant.voice));
-        play(text, Some(voice), samples);
-        return Ok(());
+    if !tc.enabled || tc.target == cfg.language {
+        match cfg.tts_engine {
+            crate::config::TtsEngine::Formant => {
+                let samples = crate::formant::synthesize(cfg, text, rate)?;
+                let voice = format!("内蔵 {}", crate::formant::voice_label(&cfg.formant.voice));
+                play(text, Some(voice), samples);
+                return Ok(());
+            }
+            crate::config::TtsEngine::Irodori => {
+                let voice = crate::irodori::voice_label(&cfg.irodori);
+                return crate::irodori::synthesize_chunks(cfg, text, rate, &mut |samples| {
+                    play(text, Some(voice.clone()), samples)
+                });
+            }
+            crate::config::TtsEngine::Voicevox => {}
+        }
     }
     if !tc.enabled || tc.target == cfg.language {
         // In pieces: playback starts after the first few moras.
@@ -770,6 +779,10 @@ fn warm_up_voice(cfg: &Config) {
         crate::config::TtsEngine::Formant => {
             let _ = crate::formant::synthesize(cfg, "あ", 24000);
         }
+        // Loads (and on first use downloads) the model.
+        crate::config::TtsEngine::Irodori => {
+            let _ = crate::irodori::synthesize(cfg, "あ", 24000);
+        }
     }
 }
 
@@ -778,6 +791,29 @@ pub fn spawn_voice_warmup(cfg: Arc<Mutex<Config>>) {
     thread::spawn(move || {
         let snapshot = cfg.lock().unwrap().clone();
         warm_up_voice(&snapshot);
+    });
+}
+
+/// Loads Irodori-TTS in the background (downloading the model on first
+/// use) when it is the selected engine, logging progress.
+pub fn spawn_irodori_init(cfg: Arc<Mutex<Config>>, events: Sender<Event>) {
+    thread::spawn(move || {
+        let snapshot = cfg.lock().unwrap().clone();
+        if snapshot.tts_engine != crate::config::TtsEngine::Irodori {
+            return;
+        }
+        let log = |msg: String| {
+            let _ = events.send(Event::Log(Level::Info, msg));
+        };
+        let result = crate::irodori::irodori(&snapshot, &log).and_then(|i| {
+            let started = std::time::Instant::now();
+            i.synthesize("あ")?;
+            log(format!("音声合成: {} (準備 {:.1?})", i.label(), started.elapsed()));
+            Ok(())
+        });
+        if let Err(e) = result {
+            let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));
+        }
     });
 }
 

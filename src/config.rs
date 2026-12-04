@@ -72,6 +72,7 @@ pub const ENV_DICT_DIR: &str = "VVCHANGER_OPEN_JTALK_DICT";
 pub const ENV_LLAMA_DIR: &str = "VVCHANGER_LLAMA_CPP";
 pub const ENV_SHERPA_DIR: &str = "VVCHANGER_SHERPA_ONNX";
 pub const ENV_KOKORO_DIR: &str = "VVCHANGER_KOKORO";
+pub const ENV_CRISPASR_DIR: &str = "VVCHANGER_CRISPASR";
 
 /// Default whisper model for the listening side: it must handle any
 /// language (kotoba-whisper only knows Japanese).
@@ -125,6 +126,62 @@ pub enum TtsEngine {
     /// before the AquesTalk1 engine was removed say "aquestalk".
     #[serde(alias = "aquestalk")]
     Formant,
+    /// Irodori-TTS run by CrispASR (`irodori.rs`).
+    Irodori,
+}
+
+/// Irodori-TTS.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct IrodoriConfig {
+    /// CrispASR installation (`lib/libcrispasr.so`); falls back to the
+    /// `VVCHANGER_CRISPASR` environment variable.
+    pub crispasr_dir: Option<PathBuf>,
+    /// A name from `irodori::MODELS` (downloaded on first use) or a path
+    /// to a `.gguf` file (then `codec` is required).
+    pub model: String,
+    /// The DAC-VAE codec GGUF; by default the one published with the model.
+    pub codec: Option<PathBuf>,
+    /// VoiceDesign models: a description of the voice.
+    pub instruct: String,
+    /// A WAV file (5-15 s) whose voice is imitated. Use only a voice you
+    /// have the right to use.
+    pub reference: Option<PathBuf>,
+    /// Flow-matching steps: fewer is faster and rougher (the model's
+    /// default is 40).
+    pub steps: u32,
+    /// Random seed; a fixed one keeps the invented voice the same.
+    pub seed: u64,
+    pub use_gpu: bool,
+    /// Vulkan's integer dot product kernels. Off: on a GTX 1650 they make
+    /// sentences of more than 8 tokens come out as silence.
+    pub gpu_int_dot: bool,
+    /// Run the DAC-VAE codec on the GPU too (CrispASR keeps it on the CPU
+    /// under Vulkan by default; the GPU is about 3x faster).
+    pub codec_gpu: bool,
+    /// ggml GPU backend ("vulkan", "cuda"); empty = automatic.
+    pub gpu_backend: String,
+    /// CPU threads; 0 = automatic.
+    pub threads: u16,
+}
+
+impl Default for IrodoriConfig {
+    fn default() -> Self {
+        Self {
+            crispasr_dir: None,
+            model: "600m-v3-voicedesign".into(),
+            codec: None,
+            instruct: "若い女性の声。明るく、はっきりと自然に話している。".into(),
+            reference: None,
+            steps: 16,
+            seed: 1,
+            use_gpu: true,
+            gpu_int_dot: false,
+            codec_gpu: true,
+            gpu_backend: String::new(),
+            threads: 0,
+        }
+    }
 }
 
 /// The built-in formant synthesizer.
@@ -337,10 +394,11 @@ pub struct Config {
     pub translate: TranslateConfig,
     pub foreign_tts: ForeignTtsConfig,
     pub listen: ListenConfig,
-    /// Engine for the user's speech: VOICEVOX or the built-in formant
-    /// synthesizer.
+    /// Engine for the user's speech: VOICEVOX, the built-in formant
+    /// synthesizer or Irodori-TTS.
     pub tts_engine: TtsEngine,
     pub formant: FormantConfig,
+    pub irodori: IrodoriConfig,
 }
 
 impl Default for Config {
@@ -372,6 +430,7 @@ impl Default for Config {
             listen: ListenConfig::default(),
             tts_engine: TtsEngine::default(),
             formant: FormantConfig::default(),
+            irodori: IrodoriConfig::default(),
         }
     }
 }
@@ -461,6 +520,16 @@ impl Config {
                 "foreign_tts.kokoro_dir",
             )?,
         ))
+    }
+
+    /// The CrispASR installation used for Irodori-TTS.
+    pub fn crispasr_dir(&self) -> Result<PathBuf> {
+        dir_or_env(
+            &self.irodori.crispasr_dir,
+            ENV_CRISPASR_DIR,
+            "CrispASR",
+            "irodori.crispasr_dir",
+        )
     }
 
     /// True when `text` should be discarded as a known whisper

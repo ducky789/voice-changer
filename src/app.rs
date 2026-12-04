@@ -215,25 +215,26 @@ pub const PARAMS: &[ParamSpec] = &[
     ParamSpec {
         label: "合成エンジン",
         min: 0.0,
-        max: 1.0,
+        max: 2.0,
         step: 1.0,
         default: 0.0,
         get: |c| match c.tts_engine {
             TtsEngine::Voicevox => 0.0,
             TtsEngine::Formant => 1.0,
+            TtsEngine::Irodori => 2.0,
         },
         set: |c, v| {
-            c.tts_engine = if v >= 0.5 {
-                TtsEngine::Formant
-            } else {
-                TtsEngine::Voicevox
+            c.tts_engine = match v.round() as i32 {
+                1 => TtsEngine::Formant,
+                2 => TtsEngine::Irodori,
+                _ => TtsEngine::Voicevox,
             }
         },
         fmt: |v| {
-            if v >= 0.5 {
-                "内蔵(フォルマント)"
-            } else {
-                "VOICEVOX"
+            match v.round() as i32 {
+                1 => "内蔵(フォルマント)",
+                2 => "Irodori-TTS",
+                _ => "VOICEVOX",
             }
             .into()
         },
@@ -252,6 +253,31 @@ pub const PARAMS: &[ParamSpec] = &[
         },
         set: |c, v| c.formant.voice = formant::VOICES[v as usize].0.into(),
         fmt: |v| formant::VOICES[v as usize].1.into(),
+    },
+    ParamSpec {
+        label: "Irodoriモデル",
+        min: 0.0,
+        max: (crate::irodori::MODELS.len() - 1) as f64,
+        step: 1.0,
+        default: 0.0,
+        get: |c| {
+            crate::irodori::MODELS
+                .iter()
+                .position(|m| m.name == c.irodori.model)
+                .unwrap_or(0) as f64
+        },
+        set: |c, v| c.irodori.model = crate::irodori::MODELS[v as usize].name.into(),
+        fmt: |v| crate::irodori::MODELS[v as usize].label.into(),
+    },
+    ParamSpec {
+        label: "Irodoriステップ",
+        min: 2.0,
+        max: 40.0,
+        step: 2.0,
+        default: 16.0,
+        get: |c| c.irodori.steps as f64,
+        set: |c, v| c.irodori.steps = v as u32,
+        fmt: |v| format!("{v:.0}"),
     },
     ParamSpec {
         label: "翻訳して話す",
@@ -456,6 +482,7 @@ impl App {
         app.refresh_devices();
         audio::spawn_voicevox_init(app.cfg.clone(), app.events_tx.clone());
         audio::spawn_whisper_init(app.cfg.clone(), app.events_tx.clone());
+        audio::spawn_irodori_init(app.cfg.clone(), app.events_tx.clone());
         if app.config().listen.enabled {
             app.start_listening();
         }
@@ -502,8 +529,12 @@ impl App {
     pub fn style_label(&self) -> String {
         {
             let c = self.config();
-            if c.tts_engine == crate::config::TtsEngine::Formant {
-                return format!("内蔵 {}", formant::voice_label(&c.formant.voice));
+            match c.tts_engine {
+                TtsEngine::Formant => {
+                    return format!("内蔵 {}", formant::voice_label(&c.formant.voice));
+                }
+                TtsEngine::Irodori => return crate::irodori::voice_label(&c.irodori),
+                TtsEngine::Voicevox => {}
             }
         }
         let id = self.config().style_id;
@@ -751,6 +782,13 @@ impl App {
             ((current + spec.step * steps) / spec.step).round() * spec.step
         };
         (spec.set)(&mut c, v.clamp(spec.min, spec.max));
+        let reload = matches!(spec.label, "合成エンジン" | "Irodoriモデル")
+            && (spec.get)(&c) != current
+            && c.tts_engine == TtsEngine::Irodori;
+        drop(c);
+        if reload {
+            audio::spawn_irodori_init(self.cfg.clone(), self.events_tx.clone());
+        }
     }
 
     fn reset_param(&mut self) {

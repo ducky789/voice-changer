@@ -43,14 +43,19 @@
       mkPackages = pkgs: rec {
         open-jtalk-dict = pkgs.callPackage ./nix/open-jtalk-dict.nix { };
         kokoro-en = pkgs.callPackage ./nix/kokoro.nix { };
+        # Irodori-TTS runtime, one per whisper acceleration.
+        crispasr = pkgs.callPackage ./nix/crispasr.nix { };
+        crispasr-cuda = pkgs.callPackage ./nix/crispasr.nix { acceleration = "cuda"; };
+        crispasr-vulkan = pkgs.callPackage ./nix/crispasr.nix { acceleration = "vulkan"; };
         withRuntime =
-          vvchanger: llama-cpp:
+          vvchanger: llama-cpp: crispasr:
           pkgs.callPackage ./nix/full.nix {
             inherit
               vvchanger
               open-jtalk-dict
               llama-cpp
               kokoro-en
+              crispasr
               ;
           };
 
@@ -60,9 +65,9 @@
         vvchanger-vulkan-unwrapped = pkgs.callPackage ./nix/package.nix { acceleration = "vulkan"; };
 
         # The same with VOICEVOX CORE and llama.cpp: these are what you run.
-        vvchanger-full = withRuntime vvchanger pkgs.llama-cpp;
-        vvchanger-cuda = withRuntime vvchanger-cuda-unwrapped pkgs.llama-cpp-cuda;
-        vvchanger-vulkan = withRuntime vvchanger-vulkan-unwrapped pkgs.llama-cpp-vulkan;
+        vvchanger-full = withRuntime vvchanger pkgs.llama-cpp crispasr;
+        vvchanger-cuda = withRuntime vvchanger-cuda-unwrapped pkgs.llama-cpp-cuda crispasr-cuda;
+        vvchanger-vulkan = withRuntime vvchanger-vulkan-unwrapped pkgs.llama-cpp-vulkan crispasr-vulkan;
         default = vvchanger-full;
       };
     in

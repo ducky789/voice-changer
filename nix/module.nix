@@ -23,12 +23,21 @@ let
     }
     .${cfg.acceleration} or pkgs.llama-cpp;
   kokoro-en = pkgs.callPackage ./kokoro.nix { };
+  crispasr = pkgs.callPackage ./crispasr.nix (
+    {
+      inherit (cfg) acceleration;
+    }
+    // lib.optionalAttrs (cfg.cudaArchitectures != null) {
+      inherit (cfg) cudaArchitectures;
+    }
+  );
   vvchanger-full = pkgs.callPackage ./full.nix {
     inherit
       vvchanger
       open-jtalk-dict
       llama-cpp
       kokoro-en
+      crispasr
       ;
   };
 in

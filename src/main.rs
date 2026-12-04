@@ -5,6 +5,7 @@ mod dsp;
 mod engines;
 mod foreign_tts;
 mod formant;
+mod irodori;
 mod listen;
 mod translate;
 mod ui;
@@ -232,11 +233,17 @@ fn say(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<()>
     Ok(())
 }
 
-/// `--say` with the built-in formant synthesizer.
+/// `--say` with the built-in formant synthesizer or Irodori-TTS.
 fn say_rule_based(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<()> {
     const RATE: u32 = 24000;
-    let synth = |t: &str| formant::synthesize(config, t, RATE);
+    let synth = |t: &str| match config.tts_engine {
+        config::TtsEngine::Irodori => irodori::synthesize(config, t, RATE),
+        _ => formant::synthesize(config, t, RATE),
+    };
     let started = std::time::Instant::now();
+    if config.tts_engine == config::TtsEngine::Irodori {
+        irodori::irodori(config, &|msg| eprintln!("{msg}"))?;
+    }
     synth("あ")?;
     eprintln!(
         "{:?}: ready in {:.2?}",
@@ -244,11 +251,24 @@ fn say_rule_based(config: &Config, text: &str, wav: Option<&std::path::Path>) ->
         started.elapsed()
     );
     let started = std::time::Instant::now();
-    let samples = synth(text)?;
+    let mut first = None;
+    let samples = if config.tts_engine == config::TtsEngine::Irodori {
+        // In sentences, as the TUI does.
+        let mut samples = Vec::new();
+        irodori::synthesize_chunks(config, text, RATE, &mut |chunk| {
+            first.get_or_insert(started.elapsed());
+            samples.extend(chunk);
+            true
+        })?;
+        samples
+    } else {
+        synth(text)?
+    };
     eprintln!(
-        "{:.2}s of audio in {:.2?}",
+        "{:.2}s of audio in {:.2?} (first piece after {:.2?})",
         samples.len() as f32 / RATE as f32,
-        started.elapsed()
+        started.elapsed(),
+        first.unwrap_or_else(|| started.elapsed())
     );
     if let Some(path) = wav {
         std::fs::write(path, dsp::encode_wav_i16(&samples, RATE)?)?;
