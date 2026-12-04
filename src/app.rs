@@ -235,7 +235,18 @@ pub struct LogLine {
     pub text: String,
 }
 
+/// Clipped input frames within about a second that trigger the warning
+/// (5 of 20 ms = 100 ms of distortion).
+const CLIP_WARN_FRAMES: u64 = 5;
+/// Minimum time between two clipping warnings.
+const CLIP_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
 pub struct App {
+    /// When the input clipping warning was last shown.
+    last_clip_warn: Option<std::time::Instant>,
+    /// `meters.clipped_frames` at the last check, and when that was.
+    clipped_seen: u64,
+    clip_window: Option<std::time::Instant>,
     pub cfg: Arc<Mutex<Config>>,
     pub config_path: PathBuf,
     /// Device lists; index 0 of the UI list is "system default" (`None`).
@@ -283,6 +294,9 @@ impl App {
             cursor: [0; 4],
             session: None,
             listener: None,
+            last_clip_warn: None,
+            clipped_seen: 0,
+            clip_window: None,
             transcript: VecDeque::new(),
             subtitles: VecDeque::new(),
             meters: Arc::new(Meters::default()),
@@ -432,6 +446,7 @@ impl App {
             self.translate_loading = true;
             audio::spawn_translate_init(self.cfg.clone(), self.events_tx.clone());
         }
+        self.check_clipping();
         let (inp, out) = self.meters.take_peaks();
         // While converting, show the level the VAD compares with its
         // threshold (frame RMS); otherwise the input peak.
@@ -581,6 +596,40 @@ impl App {
             let spec = &PARAMS[self.cursor[3]];
             (spec.set)(&mut self.config(), spec.default);
         }
+    }
+
+    /// Warns when the microphone is so loud that it distorts: whisper
+    /// cannot recognize clipped speech.
+    fn check_clipping(&mut self) {
+        let total = self
+            .meters
+            .clipped_frames
+            .load(std::sync::atomic::Ordering::Relaxed);
+        // Count over windows of about a second.
+        if self
+            .clip_window
+            .is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(1))
+        {
+            return;
+        }
+        self.clip_window = Some(std::time::Instant::now());
+        let new = total - self.clipped_seen.min(total);
+        self.clipped_seen = total;
+        if new < CLIP_WARN_FRAMES {
+            return;
+        }
+        if self
+            .last_clip_warn
+            .is_some_and(|t| t.elapsed() < CLIP_WARN_EVERY)
+        {
+            return;
+        }
+        self.last_clip_warn = Some(std::time::Instant::now());
+        self.log(
+            Level::Warn,
+            "警告",
+            "マイクの音が大きすぎて割れています(正しく認識できません)。OS のマイク音量かマイクブーストを下げてください",
+        );
     }
 
     fn push_transcript(&mut self, id: u64, typed: bool, text: String) {

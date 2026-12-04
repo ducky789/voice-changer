@@ -67,6 +67,9 @@ pub struct Meters {
     vad_rms: AtomicU32,
     /// The VAD threshold in dB (f32 bits; 0 = not running).
     vad_threshold: AtomicU32,
+    /// Input frames that hit full scale (distorted, which ruins
+    /// recognition).
+    pub clipped_frames: AtomicU64,
     pub vad_active: AtomicBool,
     pub playing: AtomicBool,
     /// Utterances waiting for recognition or synthesis.
@@ -435,6 +438,9 @@ where
     Ok(stream)
 }
 
+/// Samples at or above this are taken as clipped.
+const CLIP_LEVEL: f32 = 0.99;
+
 pub(crate) fn spawn_vad(
     mut cons: ringbuf::HeapCons<f32>,
     rate: u32,
@@ -464,6 +470,9 @@ pub(crate) fn spawn_vad(
                 continue;
             }
 
+            if frame.iter().any(|s| s.abs() >= CLIP_LEVEL) {
+                meters.clipped_frames.fetch_add(1, Ordering::Relaxed);
+            }
             let utterance = vad.push_frame(&frame, &vad_cfg);
             Meters::store_max(&meters.vad_rms, 10f32.powf(dsp::rms_db(&frame) / 20.0));
             meters
