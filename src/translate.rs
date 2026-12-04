@@ -192,6 +192,10 @@ enum PromptStyle {
     TranslateGemma,
     /// Liquid AI LFM2-*-ENJP-MT: system prompt "Translate to <lang>."
     Lfm2EnJp,
+    /// Tencent HY-MT / Hunyuan-MT: one user turn, no system prompt.
+    HyMt,
+    /// PFN PLaMo Translate: a raw PFML3 prompt instead of a chat template.
+    Plamo,
     /// Any other instruction-tuned model.
     Generic,
 }
@@ -203,6 +207,10 @@ fn prompt_style(model: &str) -> PromptStyle {
         PromptStyle::TranslateGemma
     } else if file.contains("lfm2") && file.contains("enjp") {
         PromptStyle::Lfm2EnJp
+    } else if file.contains("hy-mt") || file.contains("hunyuan-mt") {
+        PromptStyle::HyMt
+    } else if file.contains("plamo") && file.contains("translate") {
+        PromptStyle::Plamo
     } else {
         PromptStyle::Generic
     }
@@ -227,7 +235,19 @@ fn messages(style: PromptStyle, from: &str, to: &str, text: &str) -> Vec<(&'stat
             ("system", format!("Translate to {tgt}.")),
             ("user", text.to_string()),
         ],
-        PromptStyle::Generic => vec![
+        // The prompt templates from the HY-MT model card: Chinese for pairs
+        // with Chinese, English otherwise.
+        PromptStyle::HyMt if from == "zh" || to == "zh" => vec![(
+            "user",
+            format!("将以下文本翻译为{tgt}，注意只需要输出翻译后的结果，不要额外解释：\n\n{text}"),
+        )],
+        PromptStyle::HyMt => vec![(
+            "user",
+            format!(
+                "Translate the following segment into {tgt}, without additional explanation.\n\n{text}"
+            ),
+        )],
+        PromptStyle::Generic | PromptStyle::Plamo => vec![
             (
                 "system",
                 format!(
@@ -236,6 +256,28 @@ fn messages(style: PromptStyle, from: &str, to: &str, text: &str) -> Vec<(&'stat
             ),
             ("user", text.to_string()),
         ],
+    }
+}
+
+/// The complete prompt for styles that bypass the chat template.
+fn raw_prompt(style: PromptStyle, to: &str, text: &str) -> Option<String> {
+    match style {
+        // PFML3, from the PLaMo 3 Translate model card. llama.cpp adds the
+        // BOS token itself.
+        PromptStyle::Plamo => Some(format!(
+            "<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>{text}\
+             <|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>{to}<|plamo:msg|>"
+        )),
+        _ => None,
+    }
+}
+
+/// Text that ends the translation when the model emits it (besides the
+/// end-of-generation tokens).
+fn stop_markers(style: PromptStyle) -> &'static [&'static str] {
+    match style {
+        PromptStyle::Plamo => &["<|plamo:tag|>", "<|plamo:bos|>"],
+        _ => &[],
     }
 }
 
@@ -360,9 +402,12 @@ impl Translator {
         if text.is_empty() || from == to {
             return Ok(text.to_string());
         }
-        let msgs = messages(self.style, from, to, text);
         let inner = self.inner.lock().unwrap();
-        let prompt = self.apply_template(&inner, &msgs)?;
+        let prompt = match raw_prompt(self.style, to, text) {
+            Some(p) => p,
+            None => self.apply_template(&inner, &messages(self.style, from, to, text))?,
+        };
+        let stops = stop_markers(self.style);
         let api = &self.api;
         // SAFETY: handles are valid while `inner` is locked; buffers are
         // sized as passed.
@@ -408,10 +453,15 @@ impl Translator {
                     piece.as_mut_ptr().cast(),
                     piece.len() as i32,
                     0,
-                    false,
+                    // Render control tokens only when a stop marker is one.
+                    !stops.is_empty(),
                 );
                 if k > 0 {
                     out.extend_from_slice(&piece[..k as usize]);
+                }
+                if let Some(cut) = find_stop(&out, stops) {
+                    out.truncate(cut);
+                    break;
                 }
                 batch = (api.batch_get_one)(&mut token, 1);
             }
@@ -530,6 +580,14 @@ pub fn translator(cfg: &Config, progress: &dyn Fn(String)) -> Result<Arc<Transla
     Ok(t)
 }
 
+/// Byte offset of the first stop marker in `out`.
+fn find_stop(out: &[u8], stops: &[&str]) -> Option<usize> {
+    stops
+        .iter()
+        .filter_map(|m| out.windows(m.len()).position(|w| w == m.as_bytes()))
+        .min()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -543,6 +601,11 @@ mod tests {
         assert_eq!(
             prompt_style("LFM2-350M-ENJP-MT-Q5_K_M.gguf"),
             PromptStyle::Lfm2EnJp
+        );
+        assert_eq!(prompt_style("HY-MT1.5-1.8B-Q4_K_M.gguf"), PromptStyle::HyMt);
+        assert_eq!(
+            prompt_style("plamo-3-translate-2b-Q4_K_M.gguf"),
+            PromptStyle::Plamo
         );
         assert_eq!(prompt_style("qwen3-4b.gguf"), PromptStyle::Generic);
     }
@@ -564,6 +627,33 @@ mod tests {
         let m = messages(PromptStyle::Lfm2EnJp, "en", "ja", "Hello");
         assert_eq!(m[0], ("system", "Translate to Japanese.".into()));
         assert_eq!(m[1], ("user", "Hello".into()));
+    }
+
+    #[test]
+    fn hy_mt_prompt() {
+        let m = messages(PromptStyle::HyMt, "ja", "en", "こんにちは");
+        assert_eq!(
+            m,
+            vec![(
+                "user",
+                "Translate the following segment into English, without additional explanation.\n\nこんにちは".into()
+            )]
+        );
+        let m = messages(PromptStyle::HyMt, "zh", "ja", "你好");
+        assert!(m[0].1.starts_with("将以下文本翻译为Japanese"));
+    }
+
+    #[test]
+    fn plamo_prompt_and_stop() {
+        assert_eq!(
+            raw_prompt(PromptStyle::Plamo, "en", "会議").unwrap(),
+            "<|plamo:tag|>dataset<|plamo:msg|>translation<|plamo:tag|>input<|plamo:msg|>会議\
+             <|plamo:tag|>output<|plamo:key|>lang<|plamo:val|>en<|plamo:msg|>"
+        );
+        assert!(raw_prompt(PromptStyle::Generic, "en", "x").is_none());
+        let stops = stop_markers(PromptStyle::Plamo);
+        assert_eq!(find_stop(b"Meeting<|plamo:tag|>x", stops), Some(7));
+        assert_eq!(find_stop(b"Meeting", stops), None);
     }
 
     #[test]

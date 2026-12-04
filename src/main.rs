@@ -69,6 +69,10 @@ struct Cli {
     /// With --translate: target language (default: translate.target).
     #[arg(long, value_name = "LANG", requires = "translate")]
     to: Option<String>,
+    /// Translate every line of FILE (`from<TAB>to<TAB>text`) and print
+    /// `ms<TAB>from<TAB>to<TAB>text<TAB>translation` per line (no TUI).
+    #[arg(long, value_name = "FILE", conflicts_with_all = ["say", "transcribe", "translate"])]
+    translate_bench: Option<PathBuf>,
     /// Translation model name or .gguf path.
     #[arg(long, value_name = "NAME|PATH")]
     translate_model: Option<String>,
@@ -132,6 +136,10 @@ fn main() -> Result<()> {
         let from = cli.from.unwrap_or_else(|| config.language.clone());
         let to = cli.to.unwrap_or_else(|| config.translate.target.clone());
         return translate_cli(&config, &text, &from, &to);
+    }
+
+    if let Some(path) = cli.translate_bench {
+        return translate_bench(&config, &path);
     }
 
     silence_alsa_errors();
@@ -245,6 +253,35 @@ fn translate_cli(config: &Config, text: &str, from: &str, to: &str) -> Result<()
     let out = t.translate(text, from, to)?;
     eprintln!("{from} -> {to} in {:.2?}", started.elapsed());
     println!("{out}");
+    Ok(())
+}
+
+fn translate_bench(config: &Config, path: &std::path::Path) -> Result<()> {
+    let lines = std::fs::read_to_string(path)?;
+    let started = std::time::Instant::now();
+    let t = translate::translator(config, &|msg| eprintln!("{msg}"))?;
+    eprintln!("{}: ready in {:.2?}", t.label(), started.elapsed());
+    let mut total = Duration::ZERO;
+    let mut n = 0;
+    for line in lines.lines().filter(|l| !l.trim().is_empty()) {
+        let mut cols = line.splitn(3, '\t');
+        let (Some(from), Some(to), Some(text)) = (cols.next(), cols.next(), cols.next()) else {
+            anyhow::bail!("expected `from<TAB>to<TAB>text`: {line}");
+        };
+        let started = std::time::Instant::now();
+        let out = t.translate(text, from, to)?;
+        let took = started.elapsed();
+        total += took;
+        n += 1;
+        println!(
+            "{}\t{from}\t{to}\t{text}\t{}",
+            took.as_millis(),
+            out.replace(['\t', '\n'], " ")
+        );
+    }
+    if n > 0 {
+        eprintln!("{n} lines, mean {:.2?}", total / n);
+    }
     Ok(())
 }
 
