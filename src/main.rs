@@ -5,6 +5,7 @@ mod config;
 mod dsp;
 mod engines;
 mod foreign_tts;
+mod formant;
 mod listen;
 mod translate;
 mod ui;
@@ -51,6 +52,9 @@ struct Cli {
     /// Synthesize TEXT with the configured voice and exit (no TUI).
     #[arg(long, value_name = "TEXT")]
     say: Option<String>,
+    /// With --say: the engine to speak with (default: tts_engine).
+    #[arg(long, value_enum, value_name = "ENGINE")]
+    tts_engine: Option<config::TtsEngine>,
     /// With --say: write the result to a WAV file.
     #[arg(long, value_name = "PATH")]
     wav: Option<PathBuf>,
@@ -121,6 +125,9 @@ fn main() -> Result<()> {
     if cli.open_jtalk_dict.is_some() {
         config.open_jtalk_dict = cli.open_jtalk_dict;
     }
+    if let Some(e) = cli.tts_engine {
+        config.tts_engine = e;
+    }
     if let Some(m) = cli.translate_model {
         config.translate.model = m;
     }
@@ -186,6 +193,9 @@ fn main() -> Result<()> {
 /// Non-interactive synthesis for testing a backend.
 fn say(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<()> {
     const RATE: u32 = 24000;
+    if config.tts_engine != config::TtsEngine::Voicevox {
+        return say_rule_based(config, text, wav);
+    }
     let started = std::time::Instant::now();
     let styles = engines::styles(config)?;
     let label = styles
@@ -215,6 +225,34 @@ fn say(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<()>
         samples.len() as f32 / RATE as f32,
         started.elapsed(),
         first.unwrap_or_default()
+    );
+    if let Some(path) = wav {
+        std::fs::write(path, dsp::encode_wav_i16(&samples, RATE)?)?;
+        eprintln!("wrote {}", path.display());
+    }
+    Ok(())
+}
+
+/// `--say` with AquesTalk or the built-in formant synthesizer.
+fn say_rule_based(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<()> {
+    const RATE: u32 = 24000;
+    let synth = |t: &str| match config.tts_engine {
+        config::TtsEngine::Aquestalk => aquestalk::synthesize(config, t, RATE),
+        _ => formant::synthesize(config, t, RATE),
+    };
+    let started = std::time::Instant::now();
+    synth("あ")?;
+    eprintln!(
+        "{:?}: ready in {:.2?}",
+        config.tts_engine,
+        started.elapsed()
+    );
+    let started = std::time::Instant::now();
+    let samples = synth(text)?;
+    eprintln!(
+        "{:.2}s of audio in {:.2?}",
+        samples.len() as f32 / RATE as f32,
+        started.elapsed()
     );
     if let Some(path) = wav {
         std::fs::write(path, dsp::encode_wav_i16(&samples, RATE)?)?;

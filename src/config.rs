@@ -118,13 +118,29 @@ impl Default for ListenConfig {
 }
 
 /// Which engine reads the user's (Japanese) speech aloud.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum TtsEngine {
     #[default]
     Voicevox,
     /// AquesTalk1 (the "ゆっくり" voices) with AqKanji2Koe.
     Aquestalk,
+    /// The built-in formant synthesizer (`formant.rs`).
+    Formant,
+}
+
+/// The built-in formant synthesizer.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct FormantConfig {
+    /// Voice: one of `formant::VOICES`.
+    pub voice: String,
+}
+
+impl Default for FormantConfig {
+    fn default() -> Self {
+        Self { voice: "f1".into() }
+    }
 }
 
 /// AquesTalk1 and AqKanji2Koe (AQUEST). Neither may be redistributed, so
@@ -362,9 +378,11 @@ pub struct Config {
     pub translate: TranslateConfig,
     pub foreign_tts: ForeignTtsConfig,
     pub listen: ListenConfig,
-    /// Engine for the user's speech: VOICEVOX or AquesTalk.
+    /// Engine for the user's speech: VOICEVOX, AquesTalk or the built-in
+    /// formant synthesizer.
     pub tts_engine: TtsEngine,
     pub aquestalk: AquestalkConfig,
+    pub formant: FormantConfig,
 }
 
 impl Default for Config {
@@ -396,6 +414,7 @@ impl Default for Config {
             listen: ListenConfig::default(),
             tts_engine: TtsEngine::default(),
             aquestalk: AquestalkConfig::default(),
+            formant: FormantConfig::default(),
         }
     }
 }

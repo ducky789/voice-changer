@@ -712,6 +712,14 @@ fn synthesize_job(
         play(text, Some(voice), samples);
         return Ok(());
     }
+    if (!tc.enabled || tc.target == cfg.language)
+        && cfg.tts_engine == crate::config::TtsEngine::Formant
+    {
+        let samples = crate::formant::synthesize(cfg, text, rate)?;
+        let voice = format!("内蔵 {}", crate::formant::voice_label(&cfg.formant.voice));
+        play(text, Some(voice), samples);
+        return Ok(());
+    }
     if !tc.enabled || tc.target == cfg.language {
         // In pieces: playback starts after the first few moras.
         return engines::synthesize_chunks(cfg, text, cfg.style_id, rate, &mut |samples| {
@@ -772,6 +780,10 @@ fn warm_up_voice(cfg: &Config) {
         // Loads the libraries and the dictionary.
         crate::config::TtsEngine::Aquestalk => {
             let _ = crate::aquestalk::synthesize(cfg, "あ", 24000);
+        }
+        // Opens VOICEVOX CORE (for Open JTalk) if it is not open yet.
+        crate::config::TtsEngine::Formant => {
+            let _ = crate::formant::synthesize(cfg, "あ", 24000);
         }
     }
 }

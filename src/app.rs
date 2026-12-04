@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::config::TtsEngine;
 use crate::engines::Style;
 use crate::listen::{Listener, Subtitle};
-use crate::{aquestalk, dsp, foreign_tts};
+use crate::{aquestalk, dsp, foreign_tts, formant};
 
 const MAX_LOG: usize = 500;
 
@@ -215,21 +215,29 @@ pub const PARAMS: &[ParamSpec] = &[
     ParamSpec {
         label: "合成エンジン",
         min: 0.0,
-        max: 1.0,
+        max: 2.0,
         step: 1.0,
         default: 0.0,
         get: |c| match c.tts_engine {
             TtsEngine::Voicevox => 0.0,
             TtsEngine::Aquestalk => 1.0,
+            TtsEngine::Formant => 2.0,
         },
         set: |c, v| {
-            c.tts_engine = if v >= 0.5 {
-                TtsEngine::Aquestalk
-            } else {
-                TtsEngine::Voicevox
+            c.tts_engine = match v.round() as i32 {
+                1 => TtsEngine::Aquestalk,
+                2 => TtsEngine::Formant,
+                _ => TtsEngine::Voicevox,
             }
         },
-        fmt: |v| if v >= 0.5 { "AquesTalk" } else { "VOICEVOX" }.into(),
+        fmt: |v| {
+            match v.round() as i32 {
+                1 => "AquesTalk",
+                2 => "内蔵(フォルマント)",
+                _ => "VOICEVOX",
+            }
+            .into()
+        },
     },
     ParamSpec {
         label: "ゆっくりの声",
@@ -245,6 +253,21 @@ pub const PARAMS: &[ParamSpec] = &[
         },
         set: |c, v| c.aquestalk.voice = aquestalk::VOICES[v as usize].0.into(),
         fmt: |v| aquestalk::VOICES[v as usize].1.into(),
+    },
+    ParamSpec {
+        label: "内蔵の声",
+        min: 0.0,
+        max: (formant::VOICES.len() - 1) as f64,
+        step: 1.0,
+        default: 0.0,
+        get: |c| {
+            formant::VOICES
+                .iter()
+                .position(|(v, _)| *v == c.formant.voice)
+                .unwrap_or(0) as f64
+        },
+        set: |c, v| c.formant.voice = formant::VOICES[v as usize].0.into(),
+        fmt: |v| formant::VOICES[v as usize].1.into(),
     },
     ParamSpec {
         label: "翻訳して話す",
@@ -500,6 +523,9 @@ impl App {
                     "AquesTalk {}",
                     crate::aquestalk::voice_label(&c.aquestalk.voice)
                 );
+            }
+            if c.tts_engine == crate::config::TtsEngine::Formant {
+                return format!("内蔵 {}", formant::voice_label(&c.formant.voice));
             }
         }
         let id = self.config().style_id;

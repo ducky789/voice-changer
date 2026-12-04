@@ -56,6 +56,7 @@ struct Api {
     ort_unversioned_filename: unsafe extern "C" fn() -> *const c_char,
     ort_load_once: unsafe extern "C" fn(LoadOnnxruntimeOptions, *mut *const Opaque) -> i32,
     open_jtalk_new: unsafe extern "C" fn(*const c_char, *mut *mut Opaque) -> i32,
+    open_jtalk_analyze: unsafe extern "C" fn(*const Opaque, *const c_char, *mut *mut c_char) -> i32,
     default_initialize_options: unsafe extern "C" fn() -> InitializeOptions,
     synthesizer_new: unsafe extern "C" fn(
         *const Opaque,
@@ -107,6 +108,7 @@ impl Api {
             ),
             ort_load_once: sym!(lib, "voicevox_onnxruntime_load_once"),
             open_jtalk_new: sym!(lib, "voicevox_open_jtalk_rc_new"),
+            open_jtalk_analyze: sym!(lib, "voicevox_open_jtalk_rc_analyze"),
             default_initialize_options: sym!(lib, "voicevox_make_default_initialize_options"),
             synthesizer_new: sym!(lib, "voicevox_synthesizer_new"),
             model_open: sym!(lib, "voicevox_voice_model_file_open"),
@@ -191,6 +193,7 @@ impl CorePaths {
 
 pub struct Core {
     api: Api,
+    jtalk: *mut Opaque,
     synthesizer: *mut Opaque,
     models: Mutex<Vec<VoiceModel>>,
     styles: Vec<Style>,
@@ -311,6 +314,7 @@ impl Core {
 
         Ok(Self {
             api,
+            jtalk,
             synthesizer,
             models: Mutex::new(models),
             styles: merge_speakers(styles),
@@ -395,6 +399,20 @@ impl Core {
             }
         }
         Ok(())
+    }
+
+    /// Reading and accents of `text` from Open JTalk alone (no voice
+    /// model): the accent phrases of an audio query, with zero lengths and
+    /// pitches.
+    pub fn analyze(&self, text: &str) -> Result<Value> {
+        let text_c = cstring(text)?;
+        let mut out: *mut c_char = std::ptr::null_mut();
+        // SAFETY: valid Open JTalk handle, NUL terminated text and out pointer.
+        self.api.check(
+            unsafe { (self.api.open_jtalk_analyze)(self.jtalk, text_c.as_ptr(), &mut out) },
+            "text analysis failed",
+        )?;
+        Ok(serde_json::from_str(&self.api.take_json(out)?)?)
     }
 
     fn audio_query(&self, text: &str, style_id: u32) -> Result<Value> {

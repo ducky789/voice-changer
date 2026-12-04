@@ -103,6 +103,11 @@ pub fn synthesize_chunks(
     core(cfg)?.synthesize_chunks(text, style_id, &cfg.voice, sample_rate, on_chunk)
 }
 
+/// Accent phrases of `text` from Open JTalk (no voice model needed).
+pub fn analyze(cfg: &Config, text: &str) -> Result<Value> {
+    core(cfg)?.analyze(text)
+}
+
 /// Lists the voices. The first call initializes VOICEVOX CORE.
 pub fn styles(cfg: &Config) -> Result<Vec<Style>> {
     Ok(core(cfg)?.styles())
