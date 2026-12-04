@@ -32,11 +32,20 @@ pub enum Level {
 #[derive(Debug)]
 pub enum Event {
     Log(Level, String),
-    Recognized(String),
+    /// The user's speech as text; `id` identifies the utterance in the
+    /// later `Translated` / `Spoken` events.
+    Recognized {
+        id: u64,
+        text: String,
+    },
     /// The user's speech translated into the target language.
-    Translated(String),
+    Translated {
+        id: u64,
+        text: String,
+    },
     /// Text that started playing; `voice` names a non-VOICEVOX voice.
     Spoken {
+        id: u64,
         text: String,
         voice: Option<String>,
     },
@@ -189,8 +198,15 @@ pub struct Session {
 }
 
 struct TtsJob {
+    id: u64,
     text: String,
     generation: u64,
+}
+
+/// A new id for an utterance (recognized or typed).
+fn next_utterance_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
 impl Session {
@@ -280,10 +296,17 @@ impl Session {
         })
     }
 
-    /// Queues text for synthesis, bypassing recognition.
-    pub fn speak(&self, text: String) {
+    /// Queues text for synthesis, bypassing recognition. Returns the id
+    /// used in the `Translated` / `Spoken` events.
+    pub fn speak(&self, text: String) -> u64 {
+        let id = next_utterance_id();
         let generation = self.flush_gen.load(Ordering::SeqCst);
-        let _ = self.tts_tx.send(TtsJob { text, generation });
+        let _ = self.tts_tx.send(TtsJob {
+            id,
+            text,
+            generation,
+        });
+        id
     }
 
     /// Stops playback and drops everything queued for synthesis.
@@ -508,10 +531,21 @@ fn spawn_stt(
             if snapshot.is_ignored(&text) {
                 continue;
             }
-            let _ = events.send(Event::Recognized(text.clone()));
+            let id = next_utterance_id();
+            let _ = events.send(Event::Recognized {
+                id,
+                text: text.clone(),
+            });
             if !muted.load(Ordering::Relaxed) {
                 let generation = flush_gen.load(Ordering::SeqCst);
-                if tts_tx.send(TtsJob { text, generation }).is_err() {
+                if tts_tx
+                    .send(TtsJob {
+                        id,
+                        text,
+                        generation,
+                    })
+                    .is_err()
+                {
                     break;
                 }
             }
@@ -541,7 +575,7 @@ fn spawn_tts(
             }
             let snapshot = cfg.lock().unwrap().clone();
             meters.pending.fetch_add(1, Ordering::Relaxed);
-            let result = synthesize_job(&snapshot, &job.text, rate, &events);
+            let result = synthesize_job(&snapshot, job.id, &job.text, rate, &events);
             meters.pending.fetch_sub(1, Ordering::Relaxed);
             let Speech {
                 text,
@@ -558,7 +592,11 @@ fn spawn_tts(
             if stale() {
                 continue;
             }
-            let _ = events.send(Event::Spoken { text, voice });
+            let _ = events.send(Event::Spoken {
+                id: job.id,
+                text,
+                voice,
+            });
             let mut rest = &samples[..];
             while !rest.is_empty() {
                 if stop.load(Ordering::Relaxed) || stale() {
@@ -588,6 +626,7 @@ struct Speech {
 /// translation came out empty.
 fn synthesize_job(
     cfg: &Config,
+    id: u64,
     text: &str,
     rate: u32,
     events: &Sender<Event>,
@@ -615,7 +654,10 @@ fn synthesize_job(
     if translated.is_empty() {
         return Ok(None);
     }
-    let _ = events.send(Event::Translated(translated.clone()));
+    let _ = events.send(Event::Translated {
+        id,
+        text: translated.clone(),
+    });
     let samples = foreign_tts::synthesize(cfg, &translated, rate)?;
     Ok(Some(Speech {
         text: translated,

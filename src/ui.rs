@@ -13,10 +13,11 @@ const METER_MIN_DB: f32 = -70.0;
 
 pub fn draw(f: &mut Frame, app: &App) {
     let show_subs = app.listener.is_some() || !app.subtitles.is_empty();
-    let [header, body, meter, subs, logs, input, help] = Layout::vertical([
+    let [header, body, meter, said, subs, logs, input, help] = Layout::vertical([
         Constraint::Length(1),
         Constraint::Min(8),
         Constraint::Length(3),
+        Constraint::Length(7),
         Constraint::Length(if show_subs { 10 } else { 0 }),
         Constraint::Length(8),
         Constraint::Length(3),
@@ -60,6 +61,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_voices(f, app, voices, style_id);
     draw_params(f, app, params);
     draw_meter(f, app, meter);
+    draw_transcript(f, app, said);
     if show_subs {
         draw_subtitles(f, app, subs);
     }
@@ -321,6 +323,84 @@ fn draw_meter(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Line::from(spans), out);
 }
 
+/// Lines of `blocks` (oldest first) that fit `height` rows of `width`
+/// columns, keeping the newest.
+fn newest_fitting(
+    blocks: Vec<Vec<Line<'static>>>,
+    width: usize,
+    height: usize,
+) -> Vec<Line<'static>> {
+    let mut used = 0;
+    let mut kept: Vec<Vec<Line>> = Vec::new();
+    for block in blocks.into_iter().rev() {
+        let rows: usize = block.iter().map(|l| l.width().div_ceil(width).max(1)).sum();
+        if used + rows > height && !kept.is_empty() {
+            break;
+        }
+        used += rows;
+        kept.push(block);
+    }
+    kept.into_iter().rev().flatten().collect()
+}
+
+fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
+    let ordering = std::sync::atomic::Ordering::Relaxed;
+    let state = if !app.running() {
+        "停止中".to_string()
+    } else {
+        let mut s = if app.meters.vad_active.load(ordering) {
+            "● 発話中".to_string()
+        } else {
+            "待機".to_string()
+        };
+        let pending = app.meters.pending.load(ordering);
+        if pending > 0 {
+            s.push_str(&format!(" 処理中 {pending}"));
+        }
+        s
+    };
+    let title = format!("認識した発言 {state}");
+    let width = area.width.saturating_sub(2).max(1) as usize;
+    let height = area.height.saturating_sub(2) as usize;
+    let lines = if app.transcript.is_empty() {
+        vec![Line::styled(
+            "話した内容がここに表示されます(Space で変換を開始)",
+            Style::new().dark_gray(),
+        )]
+    } else {
+        let blocks = app
+            .transcript
+            .iter()
+            .map(|t| {
+                let tag = if t.typed { "[入力] " } else { "" };
+                let mut first = vec![
+                    Span::styled(format!("{} ", t.time), Style::new().dark_gray()),
+                    Span::styled(tag, Style::new().cyan()),
+                    Span::styled(t.text.clone(), Style::new().bold()),
+                ];
+                if t.spoken {
+                    first.push(Span::styled(" ♪", Style::new().green()));
+                }
+                let mut block = vec![Line::from(first)];
+                if let Some(tr) = &t.translation {
+                    block.push(Line::from(vec![
+                        Span::raw("         → "),
+                        Span::styled(tr.clone(), Style::new().yellow()),
+                    ]));
+                }
+                block
+            })
+            .collect();
+        newest_fitting(blocks, width, height)
+    };
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .block(block(&title, false)),
+        area,
+    );
+}
+
 fn draw_subtitles(f: &mut Frame, app: &App, area: Rect) {
     let title = match &app.listener {
         Some(l) => {
@@ -342,12 +422,10 @@ fn draw_subtitles(f: &mut Frame, app: &App, area: Rect) {
     };
     let width = area.width.saturating_sub(2).max(1) as usize;
     let height = area.height.saturating_sub(2) as usize;
-    // Newest at the bottom: take subtitles from the newest until the panel
-    // is full. One takes one row, two with a translation (more when
-    // wrapped).
-    let mut used = 0;
+    // Newest at the bottom. One takes one row, two with a translation
+    // (more when wrapped).
     let mut blocks: Vec<Vec<Line>> = Vec::new();
-    for s in app.subtitles.iter().rev() {
+    for s in app.subtitles.iter() {
         let mut block = vec![Line::from(vec![
             Span::styled(format!("{} ", s.time), Style::new().dark_gray()),
             Span::styled(format!("[{}] ", s.sub.lang), Style::new().cyan()),
@@ -359,14 +437,9 @@ fn draw_subtitles(f: &mut Frame, app: &App, area: Rect) {
                 Span::styled(t.clone(), Style::new().yellow().bold()),
             ]));
         }
-        let rows: usize = block.iter().map(|l| l.width().div_ceil(width).max(1)).sum();
-        if used + rows > height && !blocks.is_empty() {
-            break;
-        }
-        used += rows;
         blocks.push(block);
     }
-    let lines: Vec<Line> = blocks.into_iter().rev().flatten().collect();
+    let lines = newest_fitting(blocks, width, height);
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })

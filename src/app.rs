@@ -214,6 +214,20 @@ pub struct SubtitleLine {
     pub sub: Subtitle,
 }
 
+/// Utterances kept for the transcript panel.
+const MAX_TRANSCRIPT: usize = 200;
+
+/// One of the user's utterances: recognized speech or typed text.
+pub struct TranscriptLine {
+    pub id: u64,
+    pub time: String,
+    pub typed: bool,
+    pub text: String,
+    pub translation: Option<String>,
+    /// Playback has started.
+    pub spoken: bool,
+}
+
 pub struct LogLine {
     pub time: String,
     pub level: Level,
@@ -234,6 +248,8 @@ pub struct App {
     /// Earphone subtitles (independent of the conversion session).
     pub listener: Option<Listener>,
     pub subtitles: VecDeque<SubtitleLine>,
+    /// What the user said (or typed), newest last.
+    pub transcript: VecDeque<TranscriptLine>,
     pub meters: Arc<Meters>,
     pub muted: Arc<AtomicBool>,
     pub logs: VecDeque<LogLine>,
@@ -267,6 +283,7 @@ impl App {
             cursor: [0; 4],
             session: None,
             listener: None,
+            transcript: VecDeque::new(),
             subtitles: VecDeque::new(),
             meters: Arc::new(Meters::default()),
             muted: Arc::new(AtomicBool::new(false)),
@@ -351,9 +368,20 @@ impl App {
                     };
                     self.log(level, tag, text)
                 }
-                Event::Recognized(text) => self.log(Level::Info, "認識", text),
-                Event::Translated(text) => self.log(Level::Info, "翻訳", text),
-                Event::Spoken { text, voice } => {
+                Event::Recognized { id, text } => {
+                    self.push_transcript(id, false, text.clone());
+                    self.log(Level::Info, "認識", text);
+                }
+                Event::Translated { id, text } => {
+                    if let Some(t) = self.transcript_mut(id) {
+                        t.translation = Some(text.clone());
+                    }
+                    self.log(Level::Info, "翻訳", text);
+                }
+                Event::Spoken { id, text, voice } => {
+                    if let Some(t) = self.transcript_mut(id) {
+                        t.spoken = true;
+                    }
                     let voice = voice.unwrap_or_else(|| self.style_label());
                     self.log(Level::Info, "再生", format!("{text}  ({voice})"));
                 }
@@ -555,6 +583,24 @@ impl App {
         }
     }
 
+    fn push_transcript(&mut self, id: u64, typed: bool, text: String) {
+        if self.transcript.len() >= MAX_TRANSCRIPT {
+            self.transcript.pop_front();
+        }
+        self.transcript.push_back(TranscriptLine {
+            id,
+            time: chrono::Local::now().format("%H:%M:%S").to_string(),
+            typed,
+            text,
+            translation: None,
+            spoken: false,
+        });
+    }
+
+    fn transcript_mut(&mut self, id: u64) -> Option<&mut TranscriptLine> {
+        self.transcript.iter_mut().rev().find(|t| t.id == id)
+    }
+
     fn submit_text(&mut self) {
         let text = std::mem::take(&mut self.input_text);
         let text = text.trim();
@@ -563,7 +609,8 @@ impl App {
         }
         match &self.session {
             Some(s) => {
-                s.speak(text.to_string());
+                let id = s.speak(text.to_string());
+                self.push_transcript(id, true, text.to_string());
                 self.log(Level::Info, "入力", text.to_string());
             }
             None => self.log(
