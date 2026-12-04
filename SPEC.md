@@ -223,7 +223,8 @@ VOICEVOX は日本語しか読めないので、翻訳した英語は **Kokoro-8
 
 - 起動時と、エンジンやモデル、説明文、声の種を変えたときに、裏でモデルを読み込む(初回はダウンロード)。
 - 声の決め方は `irodori.model`(TUI の「Irodoriの声」)で選ぶ。「説明文(600M)」は VoiceDesign モデルで、`irodori.instruct`(TUI の「Irodori説明文」。Enter で文字入力欄が開き、Enter で決定、Esc で取り消し)の文から声を作る。このとき `irodori.reference` は無視する(公開されている codec に encoder が無く、参照音声を使えないため)。「参照WAV(500M)」は `irodori.reference` の WAV の声をまねる。
-- `irodori.mora_rate`(TUI の「Irodori話速」)は 1 秒あたりのモーラ数。モデルの長さ予測は文ごとに 9〜16 モーラ/秒とばらつくので、Open JTalk で数えたモーラ数と読点の数から各文の長さ(モーラ ÷ 話速 + 読点 × 0.25 秒 + 前後の無音 0.6 秒)を決め、CrispASR の `CRISPASR_IRODORI_T_LATENT` で指定する。0 でモデルの予測に任せる。既定の 9.0 はモデルの予測の平均に近い。
+- `irodori.mora_rate`(TUI の「Irodori話速」)は 1 秒あたりのモーラ数。モデルの長さ予測は文ごとに 9〜16 モーラ/秒とばらつくので、Open JTalk で数えたモーラ数と読点の数から各文の長さ(モーラ ÷ 話速 + 読点 × 0.25 秒 + 前後の無音 0.6 秒)を決め、CrispASR の `CRISPASR_IRODORI_T_LATENT` で指定する。Open JTalk が使えないときは文字から見積もる(かな 1、漢字 2 モーラ)。0 でモデルの予測に任せるが、予測は短い文(「はい。」に 2 秒など)に長すぎる時間を割り当てることがあり、余った時間に関係のない声が入る。既定の 9.0 はモデルの予測の平均に近い。
+- 参照音声は、一番大きい部分より 30 dB 以上小さい 0.2 秒を超える無音を 0.2 秒に縮めてから渡す(`crispasr_session_set_voice_samples`)。無音区間の背景雑音までまねて、生成音声の無音に雑音が乗るため。生成音声も、40 dB 以上小さい区間を先頭 0.03 秒・文中 0.3 秒・末尾 0.15 秒に縮める。
 - `irodori.seed`(TUI の「Irodori声の種」、1〜9999)は初期ノイズの乱数の種。CrispASR は文ごとに同じ種でノイズを作り直すので、同じ種なら同じ文はいつも同じ声と抑揚になる。種を変えると別の話者になる。ただし話者は文の内容にも左右されるため、文が違えば同じ種でも声が多少変わる。
 - `irodori.steps`(TUI の「Irodoriステップ」)は flow matching の段数。モデルの既定は 40 だが、遅さはほとんどコーデックと文の長さで決まり、16 でも聞き取りやすさは変わらなかった。
 - `vvc --say TEXT --tts-engine irodori [--wav out.wav]` で試せる。`VVCHANGER_DEBUG_IRODORI=1` で CrispASR のログを出す。

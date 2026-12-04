@@ -33,7 +33,7 @@ struct Api {
     close: unsafe extern "C" fn(*mut Session),
     set_codec_path: unsafe extern "C" fn(*mut Session, *const c_char) -> c_int,
     set_instruct: unsafe extern "C" fn(*mut Session, *const c_char) -> c_int,
-    set_voice: unsafe extern "C" fn(*mut Session, *const c_char, *const c_char) -> c_int,
+    set_voice_samples: unsafe extern "C" fn(*mut Session, *const f32, i32, i32, *const c_char) -> c_int,
     set_tts_steps: unsafe extern "C" fn(*mut Session, c_int) -> c_int,
     set_tts_seed: unsafe extern "C" fn(*mut Session, u64) -> c_int,
     synthesize: unsafe extern "C" fn(*mut Session, *const c_char, *mut c_int) -> *mut f32,
@@ -64,7 +64,7 @@ impl Api {
             close: sym!(lib, "crispasr_session_close"),
             set_codec_path: sym!(lib, "crispasr_session_set_codec_path"),
             set_instruct: sym!(lib, "crispasr_session_set_instruct"),
-            set_voice: sym!(lib, "crispasr_session_set_voice"),
+            set_voice_samples: sym!(lib, "crispasr_session_set_voice_samples"),
             set_tts_steps: sym!(lib, "crispasr_session_set_tts_steps"),
             set_tts_seed: sym!(lib, "crispasr_session_set_tts_seed"),
             synthesize: sym!(lib, "crispasr_session_synthesize"),
@@ -257,8 +257,9 @@ impl Irodori {
                 (this.api.set_instruct)(session, text.as_ptr());
             }
             if let Some(reference) = reference {
-                let path = cstring(reference)?;
-                if (this.api.set_voice)(session, path.as_ptr(), std::ptr::null()) != 0 {
+                let pcm = reference_samples(reference)?;
+                let n = i32::try_from(pcm.0.len())?;
+                if (this.api.set_voice_samples)(session, pcm.0.as_ptr(), n, pcm.1 as i32, std::ptr::null()) != 0 {
                     bail!(
                         "failed to use {} as the reference voice (it must be a WAV file, and the codec \
                          must contain the DAC-VAE encoder; run with VVCHANGER_DEBUG_IRODORI=1 for details)",
@@ -314,6 +315,31 @@ impl Irodori {
     }
 }
 
+/// Silence in a reference voice: long pauses carry only background noise,
+/// which the model imitates along with the voice.
+const REFERENCE_SILENCE: crate::dsp::Squeeze = crate::dsp::Squeeze {
+    below_db: 30.0,
+    lead: 0.05,
+    gap: 0.2,
+    tail: 0.05,
+};
+/// Silence in synthesized speech: the start is trimmed to speak sooner,
+/// the end keeps a pause before the next sentence.
+const OUTPUT_SILENCE: crate::dsp::Squeeze = crate::dsp::Squeeze {
+    below_db: 40.0,
+    lead: 0.03,
+    gap: 0.3,
+    tail: 0.15,
+};
+
+/// The reference WAV as mono samples, with its silent stretches cut.
+fn reference_samples(path: &Path) -> Result<(Vec<f32>, u32)> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    let (pcm, rate) =
+        crate::dsp::decode_wav_mono(&bytes).with_context(|| format!("reading {}", path.display()))?;
+    Ok((crate::dsp::squeeze_silence(&pcm, rate, &REFERENCE_SILENCE), rate))
+}
+
 /// Read by CrispASR on each synthesis: the output length in codec frames,
 /// instead of the duration predictor's.
 const T_LATENT_VAR: &str = "CRISPASR_IRODORI_T_LATENT";
@@ -326,19 +352,42 @@ const PAUSE_SECONDS: f32 = 0.25;
 const EDGE_SECONDS: f32 = 0.6;
 
 /// Output length for `text` at `cfg.irodori.mora_rate`, from the moras and
-/// pauses Open JTalk finds; None when the rate is off or the text cannot
-/// be analyzed (the model then predicts the length).
+/// pauses Open JTalk finds (estimated from the characters without it);
+/// None when the rate is off (the model then predicts the length, which
+/// for a short sentence can leave room for invented speech).
 fn fixed_frames(cfg: &Config, text: &str) -> Option<u32> {
     let rate = cfg.irodori.mora_rate;
     if rate <= 0.0 {
         return None;
     }
-    let (moras, pauses) = count_moras(&crate::engines::analyze(cfg, text).ok()?);
+    let (moras, pauses) = crate::engines::analyze(cfg, text)
+        .map(|a| count_moras(&a))
+        .unwrap_or_else(|_| estimate_moras(text));
     if moras == 0 {
         return None;
     }
     let seconds = moras as f32 / rate + pauses as f32 * PAUSE_SECONDS + EDGE_SECONDS;
     Some((seconds / FRAME_SECONDS).round() as u32)
+}
+
+/// Rough moras and pauses of `text` from its characters: a kana is one
+/// mora (small ones join the one before), a kanji about two, a Latin
+/// letter or digit one; commas are pauses.
+fn estimate_moras(text: &str) -> (usize, usize) {
+    let mut moras = 0;
+    let mut pauses = 0;
+    for c in text.chars() {
+        match c {
+            'ゃ' | 'ゅ' | 'ょ' | 'ぁ' | 'ぃ' | 'ぅ' | 'ぇ' | 'ぉ' | 'ャ' | 'ュ' | 'ョ' | 'ァ' | 'ィ' | 'ゥ'
+            | 'ェ' | 'ォ' => {}
+            '、' | ',' | '，' => pauses += 1,
+            '\u{3041}'..='\u{309f}' | '\u{30a0}'..='\u{30ff}' => moras += 1,
+            '\u{4e00}'..='\u{9fff}' | '々' => moras += 2,
+            c if c.is_alphanumeric() => moras += 1,
+            _ => {}
+        }
+    }
+    (moras, pauses)
 }
 
 /// Moras and pauses in Open JTalk's accent phrases.
@@ -396,6 +445,7 @@ pub fn irodori(cfg: &Config, progress: &dyn Fn(String)) -> Result<std::sync::Arc
 pub fn synthesize(cfg: &Config, text: &str, sample_rate: u32) -> Result<Vec<f32>> {
     let i = irodori(cfg, &|_| {})?;
     let (samples, rate) = i.synthesize(text, fixed_frames(cfg, text))?;
+    let samples = crate::dsp::squeeze_silence(&samples, rate, &OUTPUT_SILENCE);
     let gain = cfg.voice.volume_scale as f32;
     let mut out = crate::dsp::resample(&samples, rate, sample_rate);
     if gain != 1.0 {
@@ -494,6 +544,12 @@ mod tests {
         cfg.reference = None;
         assert_eq!(reference(&cfg).unwrap(), None);
         std::fs::remove_file(wav).ok();
+    }
+
+    #[test]
+    fn moras_estimated_without_open_jtalk() {
+        assert_eq!(estimate_moras("はい。"), (2, 0));
+        assert_eq!(estimate_moras("了解です、きょう。"), (4 + 2 + 2, 1));
     }
 
     #[test]

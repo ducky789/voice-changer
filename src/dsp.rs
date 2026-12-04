@@ -305,6 +305,59 @@ pub fn encode_wav_i16(samples: &[f32], sample_rate: u32) -> Result<Vec<u8>> {
     Ok(cursor.into_inner())
 }
 
+/// How [`squeeze_silence`] treats silence. Lengths in seconds.
+pub struct Squeeze {
+    /// A 10 ms frame is silent when this many dB below the loudest frame.
+    pub below_db: f32,
+    /// Silence kept before the first sound.
+    pub lead: f32,
+    /// Longest silence kept between sounds.
+    pub gap: f32,
+    /// Silence kept after the last sound.
+    pub tail: f32,
+}
+
+/// Cuts silent stretches down to `s.lead` / `s.gap` / `s.tail`, keeping
+/// the part next to each sound so that it does not start or end abruptly.
+/// Returns the input unchanged when it is all silence.
+pub fn squeeze_silence(x: &[f32], rate: u32, s: &Squeeze) -> Vec<f32> {
+    let frame = (rate as usize / 100).max(1);
+    let db: Vec<f32> = x.chunks(frame).map(rms_db).collect();
+    let loudest = db.iter().copied().fold(f32::MIN, f32::max);
+    let silent: Vec<bool> = db.iter().map(|&d| d < loudest - s.below_db).collect();
+    if silent.iter().all(|&q| q) {
+        return x.to_vec();
+    }
+    let frames = |secs: f32| (secs * 100.0).round() as usize;
+    let mut out = Vec::with_capacity(x.len());
+    let mut i = 0;
+    while i < silent.len() {
+        let mut j = i;
+        while j < silent.len() && silent[j] == silent[i] {
+            j += 1;
+        }
+        let (start, end) = (i * frame, (j * frame).min(x.len()));
+        if !silent[i] {
+            out.extend_from_slice(&x[start..end]);
+        } else if i == 0 {
+            // Keep the end of the leading silence.
+            out.extend_from_slice(&x[end.saturating_sub(frames(s.lead) * frame).max(start)..end]);
+        } else if j == silent.len() {
+            out.extend_from_slice(&x[start..(start + frames(s.tail) * frame).min(end)]);
+        } else {
+            let keep = frames(s.gap) * frame;
+            if end - start <= keep {
+                out.extend_from_slice(&x[start..end]);
+            } else {
+                out.extend_from_slice(&x[start..start + keep / 2]);
+                out.extend_from_slice(&x[end - (keep - keep / 2)..end]);
+            }
+        }
+        i = j;
+    }
+    out
+}
+
 /// Decodes a WAV file to mono f32 samples. Returns `(samples, sample_rate)`.
 pub fn decode_wav_mono(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
     let mut reader = hound::WavReader::new(Cursor::new(bytes)).context("invalid WAV data")?;
@@ -335,6 +388,24 @@ pub fn decode_wav_mono(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn silence_squeezed() {
+        let sr = 1000;
+        let sound = |ms: usize| vec![0.5f32; ms];
+        let quiet = |ms: usize| vec![0.0001f32; ms];
+        let x = [quiet(500), sound(200), quiet(1000), sound(200), quiet(100), sound(100), quiet(800)].concat();
+        let s = Squeeze {
+            below_db: 30.0,
+            lead: 0.05,
+            gap: 0.2,
+            tail: 0.1,
+        };
+        let y = squeeze_silence(&x, sr, &s);
+        // 50 + 200 + 200 (gap cut) + 200 + 100 (short gap kept) + 100 + 100.
+        assert_eq!(y.len(), 950);
+        assert_eq!(squeeze_silence(&quiet(300), sr, &s).len(), 300);
+    }
 
     fn tone(sr: u32, ms: u32, amp: f32) -> Vec<f32> {
         let n = (sr * ms / 1000) as usize;
