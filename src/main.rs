@@ -1,5 +1,4 @@
 mod app;
-mod aquestalk;
 mod audio;
 mod config;
 mod dsp;
@@ -78,8 +77,8 @@ struct Cli {
     /// `ms<TAB>from<TAB>to<TAB>text<TAB>translation` per line (no TUI).
     #[arg(long, value_name = "FILE", conflicts_with_all = ["say", "transcribe", "translate"])]
     translate_bench: Option<PathBuf>,
-    /// Synthesize every line of FILE with VOICEVOX and AquesTalk and
-    /// compare their speed (no TUI).
+    /// Synthesize every line of FILE with VOICEVOX and the built-in
+    /// formant synthesizer and compare their speed (no TUI).
     #[arg(long, value_name = "FILE", conflicts_with_all = ["say", "transcribe", "translate"])]
     tts_bench: Option<PathBuf>,
     /// Translation model name or .gguf path.
@@ -233,13 +232,10 @@ fn say(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<()>
     Ok(())
 }
 
-/// `--say` with AquesTalk or the built-in formant synthesizer.
+/// `--say` with the built-in formant synthesizer.
 fn say_rule_based(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<()> {
     const RATE: u32 = 24000;
-    let synth = |t: &str| match config.tts_engine {
-        config::TtsEngine::Aquestalk => aquestalk::synthesize(config, t, RATE),
-        _ => formant::synthesize(config, t, RATE),
-    };
+    let synth = |t: &str| formant::synthesize(config, t, RATE);
     let started = std::time::Instant::now();
     synth("あ")?;
     eprintln!(
@@ -335,8 +331,8 @@ fn tts_bench(config: &Config, path: &std::path::Path) -> Result<()> {
     let secs = |d: Duration| d.as_secs_f64();
     // Warm up both (library loading, voice models, dictionary).
     engines::synthesize(config, "あ", config.style_id, RATE)?;
-    aquestalk::synthesize(config, "あ", RATE)?;
-    println!("text\tvv_first_s\tvv_total_s\tvv_audio_s\taq_koe_s\taq_total_s\taq_audio_s\tkoe");
+    formant::synthesize(config, "あ", RATE)?;
+    println!("text\tvv_first_s\tvv_total_s\tvv_audio_s\tfm_total_s\tfm_audio_s");
     for text in &lines {
         let started = std::time::Instant::now();
         let mut first = None;
@@ -348,19 +344,15 @@ fn tts_bench(config: &Config, path: &std::path::Path) -> Result<()> {
         })?;
         let vv_total = started.elapsed();
         let started = std::time::Instant::now();
-        let koe = aquestalk::to_koe(config, text)?;
-        let koe_time = started.elapsed();
-        let started = std::time::Instant::now();
-        let aq = aquestalk::synthesize(config, text, RATE)?;
-        let aq_total = started.elapsed();
+        let fm = formant::synthesize(config, text, RATE)?;
+        let fm_total = started.elapsed();
         println!(
-            "{text}\t{:.3}\t{:.3}\t{:.2}\t{:.4}\t{:.4}\t{:.2}\t{koe}",
+            "{text}\t{:.3}\t{:.3}\t{:.2}\t{:.4}\t{:.2}",
             secs(first.unwrap_or_default()),
             secs(vv_total),
             n as f64 / f64::from(RATE),
-            secs(koe_time),
-            secs(aq_total),
-            aq.len() as f64 / f64::from(RATE),
+            secs(fm_total),
+            fm.len() as f64 / f64::from(RATE),
         );
     }
     Ok(())

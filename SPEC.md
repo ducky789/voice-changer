@@ -166,40 +166,9 @@ VOICEVOX は日本語しか読めないので、翻訳した英語は **Kokoro-8
 4. 再生待ちの音声は順番に再生する。「再生中止」で、待ちの文と再生中の音声を捨てる(世代番号で古いジョブを無効にする)。
 5. 起動時とボイスを切り替えたときに 1 モーラだけ合成しておく(そのボイスの最初の合成はモデルの準備で約 1 秒余計にかかるため)。
 
-### 3.3.1 AquesTalk(ゆっくりボイス)
+### 3.3.1 内蔵の合成エンジン(フォルマント合成)
 
-設定 `tts_engine = "aquestalk"`(TUI の設定「合成エンジン」)で、VOICEVOX の代わりに **AquesTalk1**(アクエスト、いわゆる「ゆっくりボイス」)で読み上げる。翻訳して話すときは Kokoro のまま。
-
-- AquesTalk1 はかなの音声記号列しか読めないので、認識した漢字かな交じり文を **AqKanji2Koe** で音声記号列に変換してから合成する。出力は 8kHz で、出力デバイスのレートにリサンプリングする。長い文は「。」ごとに合成する。
-- どちらもアクエストの製品で再配布できないため Nix パッケージには含めない。<https://www.a-quest.com/download.html> から AquesTalk1 Linux と AqKanji2Koe Linux のパッケージを各自ダウンロードして展開し、`[aquestalk]` の `dir` / `kanji2koe_dir`(または `$VVCHANGER_AQUESTALK` / `$VVCHANGER_AQKANJI2KOE`)で指す。ライブラリは `dlopen` で読む(`lib64/<声>/libAquesTalk.so*`、`libAqKanji2Koe.so*`、辞書 `aq_dic/aqdic.bin` をディレクトリから探す)。
-- 声は 9 種(`f1` 女性1 = いわゆるゆっくり、`f2`、`f3`、`m1`、`m2`、`r1`、`dvd`、`jgr`、`imd1`)。声ごとに別の `libAquesTalk.so` を読み込む。TUI の設定「ゆっくりの声」で選ぶ。話速は `voice.speed_scale`(50〜300%)、音量は `voice.volume_scale` を使う。音高・抑揚は効かない。
-- ライセンスキーが無いと評価版として動き、「ナ行・マ行」がすべて「ヌ」になる。評価版は製品の評価目的のみ。個人の非営利利用でも、自作アプリに組み込んで使い続けるには個人開発ライセンス(発行手数料 1,980 円)などが必要。キーは `dev_key` / `usr_key` / `kanji2koe_dev_key` に書く。
-- `vvc --tts-bench FILE` で、FILE の各行を VOICEVOX と AquesTalk で合成して時間を比べる。
-
-速度の比較(評価版、Ryzen 7 5800H、`vvc --tts-bench`。VOICEVOX はずんだもん、AquesTalk は f1。2 回の測定の範囲):
-
-| 文 | 音声の長さ(VV / AQ) | VOICEVOX 最初の部分 | VOICEVOX 全体 | AqKanji2Koe 変換 | AquesTalk 合成(変換込み) |
-| --- | --- | --- | --- | --- | --- |
-| はい、わかりました。 | 2.2 / 1.5 秒 | 0.92〜1.05 秒 | 0.92〜1.05 秒 | 0.1ms | 4ms |
-| うん。 | 0.6 / 0.3 秒 | 0.37〜0.40 秒 | 0.37〜0.40 秒 | 0.0ms | 0.3ms |
-| 明日の打ち合わせは午後三時からでよろしいですか。 | 3.8 / 3.2 秒 | 0.83〜0.88 秒 | 1.77〜1.79 秒 | 0.3ms | 3〜6ms |
-| 今日はちょっと声の調子が悪いので…よろしくお願いします。 | 6.7 / 6.3 秒 | 0.54〜0.63 秒 | 3.30〜3.33 秒 | 0.4ms | 12〜15ms |
-| えっと私はそれでいいと思うんですけど… | 4.9 / 4.5 秒 | 0.55〜0.75 秒 | 2.36〜2.37 秒 | 0.3ms | 7〜10ms |
-| 締め切りがちょっと厳しいので… | 4.8 / 4.7 秒 | 0.74〜0.87 秒 | 2.12〜2.22 秒 | 0.2〜3ms | 7〜12ms |
-| 左から敵が来てる、気をつけて。 | 3.0 / 2.7 秒 | 0.60〜0.96 秒 | 1.35〜1.69 秒 | 0.1ms | 5ms |
-
-AquesTalk は VOICEVOX の 200〜1000 倍速く、合成時間は無視できる。音声は 8kHz(電話程度の音質)。
-
-TUI での発話の終わりから声が出るまで(無音判定 300ms、仮想マイクに同じ発話を流した):
-
-| エンジン | 無音待ち | 認識 | 合成 | 合計 |
-| --- | --- | --- | --- | --- |
-| VOICEVOX | 0.30 | 0.50〜0.85 | 0.44〜0.72 | 1.29〜1.86 秒 |
-| AquesTalk | 0.30 | 0.49〜0.82 | 0.00 | **0.79〜1.12 秒** |
-
-### 3.3.2 内蔵の合成エンジン(フォルマント合成)
-
-設定 `tts_engine = "formant"`(TUI の設定「合成エンジン」で「内蔵(フォルマント)」)で、vvc に組み込んだ Rust 製の規則合成で読み上げる(`src/formant.rs`)。AquesTalk のような軽くて機械的な声を目指して一から書いたもので、AquesTalk のコードやデータは使っていない。外部のライブラリやライセンスキーは要らない。翻訳して話すときは Kokoro のまま。
+設定 `tts_engine = "formant"`(TUI の設定「合成エンジン」で「内蔵(フォルマント)」)で、vvc に組み込んだ Rust 製の規則合成で読み上げる(`src/formant.rs`)。軽くて機械的な「ゆっくり」風の声を目指して一から書いたもので、他の製品のコードやデータは使っていない。外部のライブラリやライセンスキーは要らない。翻訳して話すときは Kokoro のまま。
 
 - **読みとアクセント**: VOICEVOX CORE の中の Open JTalk(`voicevox_open_jtalk_rc_analyze`)で、文をアクセント句(モーラの子音・母音、アクセント核、句の後の間、疑問文か)にする。音声モデルは読み込まない。
 - **長さ**: 音素ごとの規則。1 モーラ約 0.13 秒、句末のモーラは 1.25 倍、読点の間は 0.22 秒。`voice.speed_scale` で割る。
@@ -214,7 +183,8 @@ TUI での発話の終わりから声が出るまで(無音判定 300ms、仮想
 | 内蔵 y1 | 2.03 秒 | 217 / 261 / 313 Hz | 93% / 5% / 1.3% / 0.1% |
 | 内蔵 f1 | 2.33 秒 | 187 / 218 / 255 Hz | 69% / 16% / 7.2% / 8.0% |
 - 速さ: 6.8 秒の文の合成が 7〜23ms(Ryzen 7 5800H)。VOICEVOX CORE がまだ開かれていなければ、最初の 1 回は開くのに時間がかかる。
-- `vvc --say TEXT --tts-engine formant [--wav out.wav]` で試せる(`--tts-engine aquestalk` も可)。
+- `vvc --say TEXT --tts-engine formant [--wav out.wav]` で試せる。`vvc --tts-bench FILE` で、FILE の各行を VOICEVOX と内蔵エンジンで合成して時間を比べる。
+- 以前あった AquesTalk1 エンジン(dlopen で読み込む方式)は削除した。設定の `tts_engine = "aquestalk"` は内蔵エンジンとして読む。
 
 聞き取りやすさの確認として、合成した音声を whisper(kotoba-whisper)で文字起こしした例(声 f1):
 
@@ -395,7 +365,7 @@ whisper_model = "small"             # モデル名、または .bin ファイル
                                     # 既定のままなら保存時に書き出さない(ビルドの既定に従う)
 whisper_threads = 0                 # 0 = 自動
 whisper_short_window = true         # 認識の窓を 15 秒にして約 2 倍速くする
-tts_engine = "voicevox"             # "voicevox"、"aquestalk"(3.3.1)、"formant"(3.3.2)
+tts_engine = "voicevox"             # "voicevox" または "formant"(3.3.1)
 whisper_use_gpu = true              # GPU 版のとき GPU を使う
 whisper_gpu_device = 0              # GPU が複数あるときの番号
 whisper_flash_attn = true           # 既定: GPU 版はオン、CPU 版はオフ(CPU では遅くなる)
@@ -404,7 +374,7 @@ style_id = 3
 ignore_phrases = ["ご視聴ありがとうございました", "チャンネル登録をお願いします"]
 
 [formant]
-voice = "y1"                        # 内蔵合成の声: y1 f1 f2 m1 m2 c1 r1(3.3.2)
+voice = "y1"                        # 内蔵合成の声: y1 f1 f2 m1 m2 c1 r1(3.3.1)
 
 [voice]
 speed_scale = 1.0

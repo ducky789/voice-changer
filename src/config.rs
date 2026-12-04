@@ -68,8 +68,6 @@ pub const DEFAULT_WHISPER_MODEL: &str = if cfg!(any(feature = "cuda", feature = 
 };
 
 pub const ENV_CORE_DIR: &str = "VVCHANGER_VOICEVOX_CORE";
-pub const ENV_AQUESTALK_DIR: &str = "VVCHANGER_AQUESTALK";
-pub const ENV_AQKANJI2KOE_DIR: &str = "VVCHANGER_AQKANJI2KOE";
 pub const ENV_DICT_DIR: &str = "VVCHANGER_OPEN_JTALK_DICT";
 pub const ENV_LLAMA_DIR: &str = "VVCHANGER_LLAMA_CPP";
 pub const ENV_SHERPA_DIR: &str = "VVCHANGER_SHERPA_ONNX";
@@ -123,9 +121,9 @@ impl Default for ListenConfig {
 pub enum TtsEngine {
     #[default]
     Voicevox,
-    /// AquesTalk1 (the "ゆっくり" voices) with AqKanji2Koe.
-    Aquestalk,
-    /// The built-in formant synthesizer (`formant.rs`).
+    /// The built-in formant synthesizer (`formant.rs`). Configs from
+    /// before the AquesTalk1 engine was removed say "aquestalk".
+    #[serde(alias = "aquestalk")]
     Formant,
 }
 
@@ -140,45 +138,6 @@ pub struct FormantConfig {
 impl Default for FormantConfig {
     fn default() -> Self {
         Self { voice: "y1".into() }
-    }
-}
-
-/// AquesTalk1 and AqKanji2Koe (AQUEST). Neither may be redistributed, so
-/// they are not part of the Nix packages: download the packages from
-/// <https://www.a-quest.com/download.html> and point these at them.
-/// Without license keys they run as evaluation versions, which say
-/// every ナ行 and マ行 sound as ヌ.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(default)]
-pub struct AquestalkConfig {
-    /// The unpacked AquesTalk1 Linux package (searched for
-    /// `lib64/<voice>/libAquesTalk.so*`); falls back to
-    /// `VVCHANGER_AQUESTALK`.
-    pub dir: Option<PathBuf>,
-    /// The unpacked AqKanji2Koe Linux package (searched for
-    /// `libAqKanji2Koe.so*` and the `aq_dic` dictionary); falls back to
-    /// `VVCHANGER_AQKANJI2KOE`.
-    pub kanji2koe_dir: Option<PathBuf>,
-    /// Voice: one of `aquestalk::VOICES` (f1 is the usual "ゆっくり").
-    pub voice: String,
-    /// AquesTalk1 development license key (lifts the evaluation limit).
-    pub dev_key: Option<String>,
-    /// AquesTalk1 use license key.
-    pub usr_key: Option<String>,
-    /// AqKanji2Koe development license key.
-    pub kanji2koe_dev_key: Option<String>,
-}
-
-impl Default for AquestalkConfig {
-    fn default() -> Self {
-        Self {
-            dir: None,
-            kanji2koe_dir: None,
-            voice: "f1".into(),
-            dev_key: None,
-            usr_key: None,
-            kanji2koe_dev_key: None,
-        }
     }
 }
 
@@ -378,10 +337,9 @@ pub struct Config {
     pub translate: TranslateConfig,
     pub foreign_tts: ForeignTtsConfig,
     pub listen: ListenConfig,
-    /// Engine for the user's speech: VOICEVOX, AquesTalk or the built-in
-    /// formant synthesizer.
+    /// Engine for the user's speech: VOICEVOX or the built-in formant
+    /// synthesizer.
     pub tts_engine: TtsEngine,
-    pub aquestalk: AquestalkConfig,
     pub formant: FormantConfig,
 }
 
@@ -413,7 +371,6 @@ impl Default for Config {
             foreign_tts: ForeignTtsConfig::default(),
             listen: ListenConfig::default(),
             tts_engine: TtsEngine::default(),
-            aquestalk: AquestalkConfig::default(),
             formant: FormantConfig::default(),
         }
     }
@@ -485,20 +442,6 @@ impl Config {
             "llama.cpp",
             "translate.llama_cpp_dir",
         )
-    }
-
-    /// The AquesTalk1 and AqKanji2Koe package directories.
-    pub fn aquestalk_paths(&self) -> Result<(PathBuf, PathBuf)> {
-        let a = &self.aquestalk;
-        Ok((
-            dir_or_env(&a.dir, ENV_AQUESTALK_DIR, "AquesTalk1", "aquestalk.dir")?,
-            dir_or_env(
-                &a.kanji2koe_dir,
-                ENV_AQKANJI2KOE_DIR,
-                "AqKanji2Koe",
-                "aquestalk.kanji2koe_dir",
-            )?,
-        ))
     }
 
     /// The sherpa-onnx installation and the Kokoro model directory.

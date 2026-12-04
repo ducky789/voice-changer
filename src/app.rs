@@ -13,7 +13,7 @@ use crate::config::Config;
 use crate::config::TtsEngine;
 use crate::engines::Style;
 use crate::listen::{Listener, Subtitle};
-use crate::{aquestalk, dsp, foreign_tts, formant};
+use crate::{dsp, foreign_tts, formant};
 
 const MAX_LOG: usize = 500;
 
@@ -215,44 +215,28 @@ pub const PARAMS: &[ParamSpec] = &[
     ParamSpec {
         label: "合成エンジン",
         min: 0.0,
-        max: 2.0,
+        max: 1.0,
         step: 1.0,
         default: 0.0,
         get: |c| match c.tts_engine {
             TtsEngine::Voicevox => 0.0,
-            TtsEngine::Aquestalk => 1.0,
-            TtsEngine::Formant => 2.0,
+            TtsEngine::Formant => 1.0,
         },
         set: |c, v| {
-            c.tts_engine = match v.round() as i32 {
-                1 => TtsEngine::Aquestalk,
-                2 => TtsEngine::Formant,
-                _ => TtsEngine::Voicevox,
+            c.tts_engine = if v >= 0.5 {
+                TtsEngine::Formant
+            } else {
+                TtsEngine::Voicevox
             }
         },
         fmt: |v| {
-            match v.round() as i32 {
-                1 => "AquesTalk",
-                2 => "内蔵(フォルマント)",
-                _ => "VOICEVOX",
+            if v >= 0.5 {
+                "内蔵(フォルマント)"
+            } else {
+                "VOICEVOX"
             }
             .into()
         },
-    },
-    ParamSpec {
-        label: "ゆっくりの声",
-        min: 0.0,
-        max: (aquestalk::VOICES.len() - 1) as f64,
-        step: 1.0,
-        default: 0.0,
-        get: |c| {
-            aquestalk::VOICES
-                .iter()
-                .position(|(v, _)| *v == c.aquestalk.voice)
-                .unwrap_or(0) as f64
-        },
-        set: |c, v| c.aquestalk.voice = aquestalk::VOICES[v as usize].0.into(),
-        fmt: |v| aquestalk::VOICES[v as usize].1.into(),
     },
     ParamSpec {
         label: "内蔵の声",
@@ -518,12 +502,6 @@ impl App {
     pub fn style_label(&self) -> String {
         {
             let c = self.config();
-            if c.tts_engine == crate::config::TtsEngine::Aquestalk {
-                return format!(
-                    "AquesTalk {}",
-                    crate::aquestalk::voice_label(&c.aquestalk.voice)
-                );
-            }
             if c.tts_engine == crate::config::TtsEngine::Formant {
                 return format!("内蔵 {}", formant::voice_label(&c.formant.voice));
             }

@@ -702,17 +702,6 @@ fn synthesize_job(
 ) -> Result<()> {
     let tc = &cfg.translate;
     if (!tc.enabled || tc.target == cfg.language)
-        && cfg.tts_engine == crate::config::TtsEngine::Aquestalk
-    {
-        let samples = crate::aquestalk::synthesize(cfg, text, rate)?;
-        let voice = format!(
-            "AquesTalk {}",
-            crate::aquestalk::voice_label(&cfg.aquestalk.voice)
-        );
-        play(text, Some(voice), samples);
-        return Ok(());
-    }
-    if (!tc.enabled || tc.target == cfg.language)
         && cfg.tts_engine == crate::config::TtsEngine::Formant
     {
         let samples = crate::formant::synthesize(cfg, text, rate)?;
@@ -776,10 +765,6 @@ fn warm_up_voice(cfg: &Config) {
     match cfg.tts_engine {
         crate::config::TtsEngine::Voicevox => {
             let _ = engines::synthesize(cfg, "あ", cfg.style_id, 24000);
-        }
-        // Loads the libraries and the dictionary.
-        crate::config::TtsEngine::Aquestalk => {
-            let _ = crate::aquestalk::synthesize(cfg, "あ", 24000);
         }
         // Opens VOICEVOX CORE (for Open JTalk) if it is not open yet.
         crate::config::TtsEngine::Formant => {
