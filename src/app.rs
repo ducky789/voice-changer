@@ -17,7 +17,10 @@ use crate::{dsp, foreign_tts};
 const MAX_LOG: usize = 500;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The pages of the side menu; the selected one fills the right side.
 pub enum Focus {
+    /// Live waveform and level graph (the start page).
+    Wave,
     Input,
     Output,
     Voice,
@@ -25,18 +28,50 @@ pub enum Focus {
 }
 
 impl Focus {
-    const ORDER: [Focus; 4] = [Focus::Input, Focus::Output, Focus::Voice, Focus::Params];
+    pub const ORDER: [Focus; 5] = [
+        Focus::Wave,
+        Focus::Input,
+        Focus::Output,
+        Focus::Voice,
+        Focus::Params,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Focus::Wave => "波形",
+            Focus::Input => "入力デバイス",
+            Focus::Output => "出力デバイス",
+            Focus::Voice => "ボイス",
+            Focus::Params => "設定",
+        }
+    }
 
     fn index(self) -> usize {
         Self::ORDER.iter().position(|&f| f == self).unwrap()
     }
 
     fn next(self) -> Self {
-        Self::ORDER[(self.index() + 1) % 4]
+        Self::ORDER[(self.index() + 1) % Self::ORDER.len()]
     }
 
     fn prev(self) -> Self {
-        Self::ORDER[(self.index() + 3) % 4]
+        Self::ORDER[(self.index() + Self::ORDER.len() - 1) % Self::ORDER.len()]
+    }
+
+    /// Index into `App::cursor` of pages with a list.
+    pub fn list(self) -> Option<usize> {
+        match self {
+            Focus::Wave => None,
+            Focus::Input => Some(0),
+            Focus::Output => Some(1),
+            Focus::Voice => Some(2),
+            Focus::Params => Some(3),
+        }
+    }
+
+    /// Pages with something to operate on (the waveform has nothing).
+    fn interactive(self) -> bool {
+        self.list().is_some()
     }
 }
 
@@ -253,7 +288,10 @@ pub struct App {
     pub inputs: Vec<DeviceEntry>,
     pub outputs: Vec<DeviceEntry>,
     pub styles: Vec<Style>,
+    /// The page shown on the right.
     pub focus: Focus,
+    /// Keys go to the side menu (true) or to the page.
+    pub in_menu: bool,
     pub cursor: [usize; 4],
     pub session: Option<Session>,
     /// Earphone subtitles (independent of the conversion session).
@@ -290,7 +328,8 @@ impl App {
             inputs: Vec::new(),
             outputs: Vec::new(),
             styles: Vec::new(),
-            focus: Focus::Voice,
+            focus: Focus::Wave,
+            in_menu: true,
             cursor: [0; 4],
             session: None,
             listener: None,
@@ -459,6 +498,7 @@ impl App {
         if self.running() {
             return;
         }
+        self.meters.wave.lock().unwrap().clear();
         match Session::start(
             self.cfg.clone(),
             self.meters.clone(),
@@ -525,6 +565,7 @@ impl App {
 
     fn list_len(&self, focus: Focus) -> usize {
         match focus {
+            Focus::Wave => 0,
             Focus::Input => self.inputs.len() + 1,
             Focus::Output => self.outputs.len() + 1,
             Focus::Voice => self.styles.len(),
@@ -534,16 +575,22 @@ impl App {
 
     fn move_cursor(&mut self, delta: isize) {
         let len = self.list_len(self.focus);
+        let Some(i) = self.focus.list() else {
+            return;
+        };
         if len == 0 {
             return;
         }
-        let i = self.focus.index();
         self.cursor[i] = (self.cursor[i] as isize + delta).rem_euclid(len as isize) as usize;
     }
 
     fn choose(&mut self) {
-        let row = self.cursor[self.focus.index()];
+        let Some(i) = self.focus.list() else {
+            return;
+        };
+        let row = self.cursor[i];
         match self.focus {
+            Focus::Wave => {}
             Focus::Input => {
                 let dev = row.checked_sub(1).and_then(|i| self.inputs.get(i).cloned());
                 self.config().input_device = dev.as_ref().map(|d| d.id.clone());
@@ -697,7 +744,12 @@ impl App {
             1.0
         };
         match key.code {
-            KeyCode::Char('q') | KeyCode::Esc => self.quit = true,
+            KeyCode::Char('q') => self.quit = true,
+            KeyCode::Esc => self.in_menu = true,
+            KeyCode::Char(c @ '1'..='5') => {
+                self.focus = Focus::ORDER[c as usize - '1' as usize];
+                self.in_menu = !self.focus.interactive();
+            }
             KeyCode::Char(' ') => {
                 if self.running() {
                     self.stop()
@@ -705,8 +757,20 @@ impl App {
                     self.start()
                 }
             }
-            KeyCode::Tab => self.focus = self.focus.next(),
-            KeyCode::BackTab => self.focus = self.focus.prev(),
+            KeyCode::Tab | KeyCode::BackTab => {
+                self.in_menu = !self.in_menu || !self.focus.interactive();
+            }
+            KeyCode::Up | KeyCode::Char('k') if self.in_menu => self.focus = self.focus.prev(),
+            KeyCode::Down | KeyCode::Char('j') if self.in_menu => self.focus = self.focus.next(),
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') if self.in_menu => {
+                self.in_menu = !self.focus.interactive();
+            }
+            KeyCode::Left | KeyCode::Char('h') if self.focus != Focus::Params => {
+                self.in_menu = true
+            }
+            _ if self.in_menu => {
+                self.global_key(key);
+            }
             KeyCode::Up | KeyCode::Char('k') => self.move_cursor(-1),
             KeyCode::Down | KeyCode::Char('j') => self.move_cursor(1),
             KeyCode::PageUp => self.move_cursor(-10),
@@ -717,6 +781,13 @@ impl App {
             KeyCode::Char('H') => self.adjust(-10.0),
             KeyCode::Char('L') => self.adjust(10.0),
             KeyCode::Delete | KeyCode::Char('d') => self.reset_param(),
+            _ => self.global_key(key),
+        }
+    }
+
+    /// Keys that work the same in the menu and on every page.
+    fn global_key(&mut self, key: KeyEvent) {
+        match key.code {
             KeyCode::Char('i') | KeyCode::Char('/') => self.editing = true,
             KeyCode::Char('x') => {
                 if let Some(s) = &self.session {
@@ -810,8 +881,9 @@ mod tests {
 
     #[test]
     fn focus_cycles() {
-        assert_eq!(Focus::Params.next(), Focus::Input);
-        assert_eq!(Focus::Input.prev(), Focus::Params);
+        assert_eq!(Focus::Params.next(), Focus::Wave);
+        assert_eq!(Focus::Wave.prev(), Focus::Params);
+        assert_eq!(Focus::Wave.next(), Focus::Input);
     }
 
     #[test]

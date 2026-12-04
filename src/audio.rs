@@ -2,6 +2,7 @@
 //! (mic -> VAD -> whisper -> VOICEVOX -> output device, or with translation
 //! on: whisper -> LLM translation -> Kokoro -> output device).
 
+use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -58,7 +59,25 @@ pub enum Event {
     StreamError(String),
 }
 
-/// Lock-free values shared between the audio callbacks, workers and the UI.
+/// One VAD frame (20 ms) of input, as drawn by the waveform view.
+#[derive(Debug, Clone, Copy)]
+pub struct WaveFrame {
+    pub min: f32,
+    pub max: f32,
+    /// Frame RMS in dB (what the VAD compares).
+    pub db: f32,
+    /// VAD threshold for this frame in dB.
+    pub threshold: f32,
+    /// Inside an utterance.
+    pub speech: bool,
+    /// Ignored because the synthesized voice was playing (half duplex).
+    pub ignored: bool,
+}
+
+/// Frames kept for the waveform view (30 s).
+const WAVE_FRAMES: usize = 1500;
+
+/// Mostly lock-free values shared between the audio callbacks, workers and the UI.
 #[derive(Default)]
 pub struct Meters {
     in_peak: AtomicU32,
@@ -70,6 +89,8 @@ pub struct Meters {
     /// Input frames that hit full scale (distorted, which ruins
     /// recognition).
     pub clipped_frames: AtomicU64,
+    /// Recent input frames for the waveform view, oldest first.
+    pub wave: Mutex<VecDeque<WaveFrame>>,
     pub vad_active: AtomicBool,
     pub playing: AtomicBool,
     /// Utterances waiting for recognition or synthesis.
@@ -81,6 +102,14 @@ impl Meters {
         let _ = cell.try_update(Ordering::Relaxed, Ordering::Relaxed, |old| {
             (value > f32::from_bits(old)).then_some(value.to_bits())
         });
+    }
+
+    fn push_wave(&self, frame: WaveFrame) {
+        let mut wave = self.wave.lock().unwrap();
+        if wave.len() >= WAVE_FRAMES {
+            wave.pop_front();
+        }
+        wave.push_back(frame);
     }
 
     /// Records the peak of a block of captured audio.
@@ -460,6 +489,17 @@ pub(crate) fn spawn_vad(
             }
             cons.pop_slice(&mut frame);
             let vad_cfg = cfg.lock().unwrap().vad.clone();
+            let (lo, hi) = frame
+                .iter()
+                .fold((0.0f32, 0.0f32), |(lo, hi), &s| (lo.min(s), hi.max(s)));
+            let wave = |speech, ignored, threshold: f64| WaveFrame {
+                min: lo,
+                max: hi,
+                db: dsp::rms_db(&frame),
+                threshold: threshold as f32,
+                speech,
+                ignored,
+            };
 
             if meters.playing.load(Ordering::Relaxed) {
                 last_playing = Instant::now();
@@ -467,6 +507,7 @@ pub(crate) fn spawn_vad(
             if vad_cfg.half_duplex && last_playing.elapsed() < HALF_DUPLEX_TAIL {
                 vad.reset();
                 meters.vad_active.store(false, Ordering::Relaxed);
+                meters.push_wave(wave(false, true, vad.threshold_db()));
                 continue;
             }
 
@@ -474,6 +515,7 @@ pub(crate) fn spawn_vad(
                 meters.clipped_frames.fetch_add(1, Ordering::Relaxed);
             }
             let utterance = vad.push_frame(&frame, &vad_cfg);
+            meters.push_wave(wave(vad.in_speech(), false, vad.threshold_db()));
             Meters::store_max(&meters.vad_rms, 10f32.powf(dsp::rms_db(&frame) / 20.0));
             meters
                 .vad_threshold

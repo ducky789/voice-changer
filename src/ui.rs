@@ -3,7 +3,9 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
+use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
+use ratatui::widgets::canvas::{Canvas, Line as CanvasLine};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
 use crate::app::{App, Focus, PARAMS};
@@ -15,11 +17,11 @@ pub fn draw(f: &mut Frame, app: &App) {
     let show_subs = app.listener.is_some() || !app.subtitles.is_empty();
     let [header, body, meter, said, subs, logs, input, help] = Layout::vertical([
         Constraint::Length(1),
-        Constraint::Min(8),
+        Constraint::Min(12),
         Constraint::Length(3),
         Constraint::Length(7),
         Constraint::Length(if show_subs { 10 } else { 0 }),
-        Constraint::Length(8),
+        Constraint::Length(6),
         Constraint::Length(3),
         Constraint::Length(1),
     ])
@@ -27,39 +29,35 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     draw_header(f, app, header);
 
-    let [left, voices, params] = Layout::horizontal([
-        Constraint::Percentage(32),
-        Constraint::Percentage(34),
-        Constraint::Percentage(34),
-    ])
-    .areas(body);
-    let [inputs, outputs] =
-        Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(left);
+    let [menu, page] =
+        Layout::horizontal([Constraint::Length(18), Constraint::Min(20)]).areas(body);
+    draw_menu(f, app, menu);
 
     let (chosen_in, chosen_out, style_id) = {
         let c = app.config();
         (c.input_device.clone(), c.output_device.clone(), c.style_id)
     };
-    draw_devices(
-        f,
-        app,
-        inputs,
-        Focus::Input,
-        "入力デバイス",
-        &app.inputs,
-        chosen_in.as_deref(),
-    );
-    draw_devices(
-        f,
-        app,
-        outputs,
-        Focus::Output,
-        "出力デバイス",
-        &app.outputs,
-        chosen_out.as_deref(),
-    );
-    draw_voices(f, app, voices, style_id);
-    draw_params(f, app, params);
+    match app.focus {
+        Focus::Wave => draw_wave(f, app, page),
+        Focus::Input => draw_devices(
+            f,
+            app,
+            page,
+            Focus::Input,
+            &app.inputs,
+            chosen_in.as_deref(),
+        ),
+        Focus::Output => draw_devices(
+            f,
+            app,
+            page,
+            Focus::Output,
+            &app.outputs,
+            chosen_out.as_deref(),
+        ),
+        Focus::Voice => draw_voices(f, app, page, style_id),
+        Focus::Params => draw_params(f, app, page),
+    }
     draw_meter(f, app, meter);
     draw_transcript(f, app, said);
     if show_subs {
@@ -70,8 +68,12 @@ pub fn draw(f: &mut Frame, app: &App) {
 
     let keys = if app.editing {
         " Enter:読み上げ  Esc:入力終了"
+    } else if app.in_menu {
+        " Space:開始/停止 ↑↓:メニュー Enter/→:開く 1-5:ページ i:文字入力 t:翻訳 e:字幕 x:再生中止 m:ミュート ?:ヘルプ q:終了"
+    } else if app.focus == Focus::Params {
+        " Space:開始/停止 ↑↓:選択 ←→:調整 d:既定値 Esc/Tab:メニューへ i:文字入力 t:翻訳 e:字幕 ?:ヘルプ q:終了"
     } else {
-        " Space:開始/停止 Tab:移動 Enter:決定 ←→:調整 i:文字入力 t:翻訳 e:字幕 x:再生中止 m:ミュート ?:ヘルプ q:終了"
+        " Space:開始/停止 ↑↓:選択 Enter:決定 Esc/←:メニューへ i:文字入力 t:翻訳 e:字幕 ?:ヘルプ q:終了"
     };
     f.render_widget(Paragraph::new(keys).dark_gray(), help);
 
@@ -144,6 +146,137 @@ fn draw_header(f: &mut Frame, app: &App, area: Rect) {
     f.render_widget(Line::from(spans), area);
 }
 
+/// Whether the page `focus` has the keyboard.
+fn page_focused(app: &App, focus: Focus) -> bool {
+    app.focus == focus && !app.in_menu
+}
+
+fn draw_menu(f: &mut Frame, app: &App, area: Rect) {
+    let items: Vec<ListItem> = Focus::ORDER
+        .iter()
+        .enumerate()
+        .map(|(i, p)| {
+            let num = Span::styled(format!("{} ", i + 1), Style::new().dark_gray());
+            ListItem::new(Line::from(vec![num, Span::raw(p.label())]))
+        })
+        .collect();
+    let selected = Focus::ORDER.iter().position(|&p| p == app.focus);
+    let style = if app.in_menu {
+        highlight()
+    } else {
+        Style::new().cyan().bold()
+    };
+    let list = List::new(items)
+        .block(block("メニュー", app.in_menu))
+        .highlight_style(style)
+        .highlight_symbol("▶");
+    f.render_stateful_widget(
+        list,
+        area,
+        &mut ListState::default().with_selected(selected),
+    );
+}
+
+/// Maps an amplitude to -1..1 on a log scale, so that quiet speech is
+/// still visible: `WAVE_FLOOR_DB` and below are 0, full scale is 1.
+fn wave_scale(a: f32) -> f64 {
+    let db = 20.0 * a.abs().max(1e-6).log10();
+    let v = ((db - WAVE_FLOOR_DB) / -WAVE_FLOOR_DB).clamp(0.0, 1.0) as f64;
+    v.copysign(a as f64)
+}
+
+const WAVE_FLOOR_DB: f32 = -60.0;
+
+fn draw_wave(f: &mut Frame, app: &App, area: Rect) {
+    let running = app.running();
+    let frames: Vec<crate::audio::WaveFrame> = {
+        let wave = app.meters.wave.lock().unwrap();
+        // Two braille dots per column: one frame (20 ms) per dot.
+        let n = (area.width.saturating_sub(2) as usize * 2).min(wave.len());
+        wave.iter().skip(wave.len() - n).copied().collect()
+    };
+    let title = format!(
+        "入力の波形(直近 {:.1} 秒、対数表示)",
+        frames.len() as f32 * 0.02
+    );
+    if !running || frames.is_empty() {
+        let text = if running {
+            "マイクの音を待っています…"
+        } else {
+            "Space で変換を開始すると、マイクの波形がここに表示されます"
+        };
+        f.render_widget(
+            Paragraph::new(text)
+                .dark_gray()
+                .block(block(&title, page_focused(app, Focus::Wave))),
+            area,
+        );
+        return;
+    }
+    let [top, bottom] =
+        Layout::vertical([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(area);
+    let n = frames.len() as f64;
+
+    let waveform = Canvas::default()
+        .block(block(&title, false))
+        .marker(Marker::Braille)
+        .x_bounds([0.0, n.max(1.0)])
+        .y_bounds([-1.0, 1.0])
+        .paint(|ctx| {
+            for (i, w) in frames.iter().enumerate() {
+                let color = if w.ignored {
+                    Color::DarkGray
+                } else if w.speech {
+                    Color::Green
+                } else {
+                    Color::Gray
+                };
+                let x = i as f64;
+                ctx.draw(&CanvasLine::new(
+                    x,
+                    wave_scale(w.min),
+                    x,
+                    wave_scale(w.max),
+                    color,
+                ));
+            }
+        });
+    f.render_widget(waveform, top);
+
+    let last = frames.last().unwrap();
+    let level_title = format!(
+        "音量 {:.0} dB / しきい値 {:.0} dB(緑: 発話中、灰: 読み上げ中は無視)",
+        last.db, last.threshold
+    );
+    let level = Canvas::default()
+        .block(block(&level_title, false))
+        .marker(Marker::Braille)
+        .x_bounds([0.0, n.max(1.0)])
+        .y_bounds([METER_MIN_DB as f64, 0.0])
+        .paint(|ctx| {
+            for (i, pair) in frames.windows(2).enumerate() {
+                let (a, b) = (pair[0], pair[1]);
+                let x = i as f64;
+                ctx.draw(&CanvasLine::new(
+                    x,
+                    a.threshold as f64,
+                    x + 1.0,
+                    b.threshold as f64,
+                    Color::Yellow,
+                ));
+                let color = if b.speech { Color::Green } else { Color::Cyan };
+                ctx.draw(&CanvasLine::new(
+                    x,
+                    a.db.max(METER_MIN_DB) as f64,
+                    x + 1.0,
+                    b.db.max(METER_MIN_DB) as f64,
+                    color,
+                ));
+            }
+        });
+    f.render_widget(level, bottom);
+}
+
 fn list_state(selected: usize) -> ListState {
     ListState::default().with_selected(Some(selected))
 }
@@ -157,7 +290,6 @@ fn draw_devices(
     app: &App,
     area: Rect,
     focus: Focus,
-    title: &str,
     devices: &[DeviceEntry],
     chosen: Option<&str>,
 ) {
@@ -190,14 +322,14 @@ fn draw_devices(
         _ => 1,
     };
     let list = List::new(items)
-        .block(block(title, app.focus == focus))
+        .block(block(focus.label(), page_focused(app, focus)))
         .highlight_style(highlight())
         .highlight_symbol("▶");
     f.render_stateful_widget(list, area, &mut list_state(app.cursor[idx]));
 }
 
 fn draw_voices(f: &mut Frame, app: &App, area: Rect, style_id: u32) {
-    let focused = app.focus == Focus::Voice;
+    let focused = page_focused(app, Focus::Voice);
     if app.styles.is_empty() {
         let text = match app.voicevox_ok {
             Some(false) => "VOICEVOX CORE を読み込めませんでした。ログを確認してください",
@@ -250,7 +382,7 @@ fn draw_params(f: &mut Frame, app: &App, area: Rect) {
         })
         .collect();
     let list = List::new(items)
-        .block(block("設定", app.focus == Focus::Params))
+        .block(block("設定", page_focused(app, Focus::Params)))
         .highlight_style(highlight())
         .highlight_symbol("▶");
     f.render_stateful_widget(list, area, &mut list_state(app.cursor[3]));
@@ -497,8 +629,10 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect) {
 fn draw_help(f: &mut Frame) {
     let text = vec![
         Line::from("Space        変換の開始 / 停止"),
-        Line::from("Tab/S-Tab    パネルの移動"),
-        Line::from("↑↓ / j k     カーソル移動"),
+        Line::from("↑↓ / j k     メニュー・リストの移動"),
+        Line::from("Enter / →    メニューのページを開く"),
+        Line::from("Esc / Tab    メニューに戻る"),
+        Line::from("1〜5         ページへ直接移動 (1 = 波形)"),
         Line::from("Enter        デバイス・ボイスを選ぶ"),
         Line::from("←→ / h l     設定値を変える (Shift で 10 倍)"),
         Line::from("Del / d      設定値を既定に戻す"),
