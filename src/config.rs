@@ -52,7 +52,7 @@ impl Default for VadConfig {
             auto_threshold: true,
             noise_margin_db: 10.0,
             ai_check: true,
-            silence_ms: 400,
+            silence_ms: 300,
             min_speech_ms: 250,
             max_utterance_s: 15.0,
         }
