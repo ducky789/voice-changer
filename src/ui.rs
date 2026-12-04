@@ -3,10 +3,10 @@
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style, Stylize};
-use ratatui::symbols::Marker;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::canvas::{Canvas, Line as CanvasLine};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
+
+use tui_chart::{Axis, LineChart, Oscilloscope, Series};
 
 use crate::app::{App, Focus, PARAMS};
 use crate::audio::{DeviceEntry, Level};
@@ -82,7 +82,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     }
 }
 
-fn block(title: &str, focused: bool) -> Block<'_> {
+fn block(title: &str, focused: bool) -> Block<'static> {
     let b = Block::bordered()
         .title(format!(" {title} "))
         .border_type(BorderType::Rounded);
@@ -191,15 +191,13 @@ fn draw_wave(f: &mut Frame, app: &App, area: Rect) {
     let running = app.running();
     let frames: Vec<crate::audio::WaveFrame> = {
         let wave = app.meters.wave.lock().unwrap();
-        // Two braille dots per column: one frame (20 ms) per dot.
+        // About one frame (20 ms) per braille dot column.
         let n = (area.width.saturating_sub(2) as usize * 2).min(wave.len());
         wave.iter().skip(wave.len() - n).copied().collect()
     };
-    let title = format!(
-        "入力の波形(直近 {:.1} 秒、対数表示)",
-        frames.len() as f32 * 0.02
-    );
-    if !running || frames.is_empty() {
+    let secs = frames.len() as f64 * 0.02;
+    let title = format!("入力の波形(直近 {secs:.1} 秒、対数表示)");
+    if !running || frames.len() < 2 {
         let text = if running {
             "マイクの音を待っています…"
         } else {
@@ -215,66 +213,60 @@ fn draw_wave(f: &mut Frame, app: &App, area: Rect) {
     }
     let [top, bottom] =
         Layout::vertical([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(area);
+    let last = *frames.last().unwrap();
+
+    // tui-chart's oscilloscope draws one trace: alternating each frame's
+    // minimum and maximum fills the envelope of the waveform.
+    let color = if last.ignored {
+        Color::DarkGray
+    } else if last.speech {
+        Color::Green
+    } else {
+        Color::Cyan
+    };
+    let scope = Oscilloscope::new(
+        frames
+            .iter()
+            .flat_map(|w| [wave_scale(w.min), wave_scale(w.max)]),
+    )
+    .color(color)
+    .block(block(&title, false));
+    f.render_widget(scope, top);
+
     let n = frames.len() as f64;
-
-    let waveform = Canvas::default()
-        .block(block(&title, false))
-        .marker(Marker::Braille)
-        .x_bounds([0.0, n.max(1.0)])
-        .y_bounds([-1.0, 1.0])
-        .paint(|ctx| {
-            for (i, w) in frames.iter().enumerate() {
-                let color = if w.ignored {
-                    Color::DarkGray
-                } else if w.speech {
-                    Color::Green
-                } else {
-                    Color::Gray
-                };
-                let x = i as f64;
-                ctx.draw(&CanvasLine::new(
-                    x,
-                    wave_scale(w.min),
-                    x,
-                    wave_scale(w.max),
-                    color,
-                ));
-            }
-        });
-    f.render_widget(waveform, top);
-
-    let last = frames.last().unwrap();
+    let x = |i: usize| (i as f64 - n + 1.0) * 0.02;
+    let level = Series::new("音量")
+        .data(
+            frames
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (x(i), w.db.max(METER_MIN_DB) as f64)),
+        )
+        .color(color);
+    let threshold = Series::new("しきい値")
+        .data(
+            frames
+                .iter()
+                .enumerate()
+                .map(|(i, w)| (x(i), w.threshold as f64)),
+        )
+        .color(Color::Yellow);
+    let state = if last.ignored {
+        "読み上げ中は無視"
+    } else if last.speech {
+        "発話中"
+    } else {
+        "待機"
+    };
     let level_title = format!(
-        "音量 {:.0} dB / しきい値 {:.0} dB(緑: 発話中、灰: 読み上げ中は無視)",
+        "音量 {:.0} dB / しきい値 {:.0} dB({state})",
         last.db, last.threshold
     );
-    let level = Canvas::default()
-        .block(block(&level_title, false))
-        .marker(Marker::Braille)
-        .x_bounds([0.0, n.max(1.0)])
-        .y_bounds([METER_MIN_DB as f64, 0.0])
-        .paint(|ctx| {
-            for (i, pair) in frames.windows(2).enumerate() {
-                let (a, b) = (pair[0], pair[1]);
-                let x = i as f64;
-                ctx.draw(&CanvasLine::new(
-                    x,
-                    a.threshold as f64,
-                    x + 1.0,
-                    b.threshold as f64,
-                    Color::Yellow,
-                ));
-                let color = if b.speech { Color::Green } else { Color::Cyan };
-                ctx.draw(&CanvasLine::new(
-                    x,
-                    a.db.max(METER_MIN_DB) as f64,
-                    x + 1.0,
-                    b.db.max(METER_MIN_DB) as f64,
-                    color,
-                ));
-            }
-        });
-    f.render_widget(level, bottom);
+    let chart = LineChart::new(vec![level, threshold])
+        .x_axis(Axis::new().bounds(x(0), 0.0))
+        .y_axis(Axis::new().bounds(METER_MIN_DB as f64, 0.0))
+        .block(block(&level_title, false));
+    f.render_widget(chart, bottom);
 }
 
 fn list_state(selected: usize) -> ListState {
