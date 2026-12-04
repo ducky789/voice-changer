@@ -762,6 +762,20 @@ pub fn spawn_translate_init(cfg: Arc<Mutex<Config>>, events: Sender<Event>) {
     });
 }
 
+/// Synthesizes a single mora with the selected voice: the first synthesis
+/// with a voice loads its model and takes about a second longer.
+fn warm_up_voice(cfg: &Config) {
+    let _ = engines::synthesize(cfg, "あ", cfg.style_id, 24000);
+}
+
+/// Prepares the selected voice in the background (after switching voices).
+pub fn spawn_voice_warmup(cfg: Arc<Mutex<Config>>) {
+    thread::spawn(move || {
+        let snapshot = cfg.lock().unwrap().clone();
+        warm_up_voice(&snapshot);
+    });
+}
+
 /// Loads VOICEVOX CORE (and lists its voices) in the background.
 pub fn spawn_voicevox_init(cfg: Arc<Mutex<Config>>, events: Sender<Event>) {
     thread::spawn(move || {
@@ -772,6 +786,7 @@ pub fn spawn_voicevox_init(cfg: Arc<Mutex<Config>>, events: Sender<Event>) {
                 let _ = events.send(Event::Log(Level::Info, format!("音声合成: {label}")));
                 let _ = events.send(Event::Styles(styles));
                 let _ = events.send(Event::VoicevoxReady(true));
+                warm_up_voice(&snapshot);
             }
             Err(e) => {
                 let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));

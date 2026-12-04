@@ -693,6 +693,7 @@ impl App {
                 if let Some(style) = self.styles.get(row).cloned() {
                     self.config().style_id = style.id;
                     self.log(Level::Info, "設定", format!("ボイス: {}", style.label()));
+                    audio::spawn_voice_warmup(self.cfg.clone());
                 }
             }
             Focus::Params => self.adjust(1.0),
