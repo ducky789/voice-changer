@@ -216,29 +216,65 @@ const SPECTRUM_ZONES: [(f64, f64, Color); 3] = [
 
 fn draw_spectrum(f: &mut Frame, app: &App, area: Rect) {
     let ordering = std::sync::atomic::Ordering::Relaxed;
-    let state = if !app.running() {
-        "停止中".to_string()
-    } else if app.meters.playing.load(ordering) && app.config().vad.half_duplex {
-        "読み上げ中(マイクは無視)".to_string()
+    let playing = app.meters.playing.load(ordering);
+    let in_state = if !app.running() {
+        "停止中"
+    } else if playing && app.config().vad.half_duplex {
+        "読み上げ中(マイクは無視)"
     } else if app.meters.vad_active.load(ordering) {
-        "● 発話中".to_string()
+        "● 発話中"
     } else {
-        "待機".to_string()
+        "待機"
     };
-    let title = format!("いまの音の分布(周波数ごとの強さ) {state}");
-    let outer = block(&title, page_focused(app, Focus::Wave));
+    let out_state = if !app.running() {
+        "停止中"
+    } else if playing {
+        "● 再生中"
+    } else {
+        "無音"
+    };
+    let [top, bottom] =
+        Layout::vertical([Constraint::Percentage(50), Constraint::Percentage(50)]).areas(area);
+    let focused = page_focused(app, Focus::Wave);
+    draw_spectrum_panel(
+        f,
+        app,
+        top,
+        &format!("入力(マイク)の音の分布 {in_state}"),
+        &app.spectrum,
+        focused,
+    );
+    draw_spectrum_panel(
+        f,
+        app,
+        bottom,
+        &format!("出力(読み上げる声)の音の分布 {out_state}"),
+        &app.spectrum_out,
+        false,
+    );
+}
+
+/// One spectrum (`sp`) in braille dots with frequency labels.
+fn draw_spectrum_panel(
+    f: &mut Frame,
+    app: &App,
+    area: Rect,
+    title: &str,
+    sp: &crate::app::SpectrumView,
+    focused: bool,
+) {
+    let outer = block(title, focused);
     let inner = outer.inner(area);
     f.render_widget(outer, area);
     if !app.running() {
         f.render_widget(
-            Paragraph::new("Space で変換を開始すると、マイクの音の周波数分布がここに表示されます")
+            Paragraph::new("Space で変換を開始すると、音の周波数分布がここに表示されます")
                 .dark_gray(),
             inner,
         );
         return;
     }
-    let [bars, labels] = Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).areas(inner);
-    let sp = &app.spectrum;
+    let [bars, labels] = Layout::vertical([Constraint::Min(1), Constraint::Length(1)]).areas(inner);
     let n = sp.bars.len() as f64;
     // Braille dots: 2 x 4 per cell, one band per dot column on a wide
     // terminal.

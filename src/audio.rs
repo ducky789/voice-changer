@@ -59,15 +59,24 @@ pub enum Event {
     StreamError(String),
 }
 
-/// The latest input samples, for the spectrum view.
+/// The latest samples of a stream, for the spectrum view.
 #[derive(Debug, Default)]
-pub struct RecentInput {
+pub struct RecentAudio {
     pub samples: VecDeque<f32>,
     pub rate: u32,
 }
 
 /// Samples kept for the spectrum view (enough for one FFT window).
 const RECENT_SAMPLES: usize = 8192;
+
+impl RecentAudio {
+    fn push(&mut self, samples: &[f32], rate: u32) {
+        self.rate = rate;
+        self.samples.extend(samples.iter().copied());
+        let excess = self.samples.len().saturating_sub(RECENT_SAMPLES);
+        self.samples.drain(..excess);
+    }
+}
 
 /// Mostly lock-free values shared between the audio callbacks, workers and the UI.
 #[derive(Default)]
@@ -82,7 +91,9 @@ pub struct Meters {
     /// recognition).
     pub clipped_frames: AtomicU64,
     /// The latest input samples (spectrum view).
-    pub recent: Mutex<RecentInput>,
+    pub recent: Mutex<RecentAudio>,
+    /// The latest output samples, as played (spectrum view).
+    pub recent_out: Mutex<RecentAudio>,
     pub vad_active: AtomicBool,
     pub playing: AtomicBool,
     /// Utterances waiting for recognition or synthesis.
@@ -97,11 +108,7 @@ impl Meters {
     }
 
     fn push_recent(&self, frame: &[f32], rate: u32) {
-        let mut recent = self.recent.lock().unwrap();
-        recent.rate = rate;
-        recent.samples.extend(frame.iter().copied());
-        let excess = recent.samples.len().saturating_sub(RECENT_SAMPLES);
-        recent.samples.drain(..excess);
+        self.recent.lock().unwrap().push(frame, rate);
     }
 
     /// Records the peak of a block of captured audio.
@@ -430,6 +437,7 @@ where
     T: SizedSample + FromSample<f32>,
 {
     let channels = config.channels.max(1) as usize;
+    let rate = config.sample_rate;
     let mut mono: Vec<f32> = vec![0.0; 16384];
     let stream = dev.build_output_stream::<T, _, _>(
         config,
@@ -444,6 +452,10 @@ where
             let got = cons.pop_slice(&mut mono[..frames]);
             mono[got..frames].fill(0.0);
             meters.playing.store(got > 0, Ordering::Relaxed);
+            // Never block the audio thread: skip when the UI holds it.
+            if let Ok(mut recent) = meters.recent_out.try_lock() {
+                recent.push(&mono[..frames], rate);
+            }
             let mut peak = 0.0f32;
             for (frame, &s) in data.chunks_mut(channels).zip(&mono[..frames]) {
                 peak = peak.max(s.abs());

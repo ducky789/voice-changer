@@ -315,11 +315,11 @@ impl Default for SpectrumView {
 }
 
 impl SpectrumView {
-    /// Analyzes the latest input. Bars rise at once and fall smoothly;
-    /// peak caps fall slower.
-    fn update(&mut self, meters: &Meters, running: bool) {
+    /// Analyzes the latest samples of `source`. Bars rise at once and
+    /// fall smoothly; peak caps fall slower.
+    fn update(&mut self, source: &Mutex<audio::RecentAudio>, running: bool) {
         let levels = if running {
-            let recent = meters.recent.lock().unwrap();
+            let recent = source.lock().unwrap();
             let samples: Vec<f32> = recent.samples.iter().copied().collect();
             self.analyzer
                 .band_levels(&samples, recent.rate, &self.bands)
@@ -338,7 +338,10 @@ impl SpectrumView {
 }
 
 pub struct App {
+    /// Spectra of the microphone input and of the output (synthesized
+    /// voice).
     pub spectrum: SpectrumView,
+    pub spectrum_out: SpectrumView,
     /// When the input clipping warning was last shown.
     last_clip_warn: Option<std::time::Instant>,
     /// `meters.clipped_frames` at the last check, and when that was.
@@ -398,6 +401,7 @@ impl App {
             last_clip_warn: None,
             clipped_seen: 0,
             clip_window: None,
+            spectrum_out: SpectrumView::default(),
             spectrum: SpectrumView::default(),
             transcript: VecDeque::new(),
             subtitles: VecDeque::new(),
@@ -550,7 +554,8 @@ impl App {
         }
         self.check_clipping();
         let running = self.running();
-        self.spectrum.update(&self.meters, running);
+        self.spectrum.update(&self.meters.recent, running);
+        self.spectrum_out.update(&self.meters.recent_out, running);
         let (inp, out) = self.meters.take_peaks();
         // While converting, show the level the VAD compares with its
         // threshold (frame RMS); otherwise the input peak.
@@ -564,6 +569,7 @@ impl App {
             return;
         }
         self.meters.recent.lock().unwrap().samples.clear();
+        self.meters.recent_out.lock().unwrap().samples.clear();
         match Session::start(
             self.cfg.clone(),
             self.meters.clone(),
