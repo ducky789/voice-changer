@@ -91,6 +91,18 @@ pub fn synthesize(cfg: &Config, text: &str, style_id: u32, sample_rate: u32) -> 
     core(cfg)?.synthesize(text, style_id, &cfg.voice, sample_rate)
 }
 
+/// Synthesizes `text` in pieces, handing each to `on_chunk` as soon as it
+/// is ready (see [`crate::vvcore::Core::synthesize_chunks`]).
+pub fn synthesize_chunks(
+    cfg: &Config,
+    text: &str,
+    style_id: u32,
+    sample_rate: u32,
+    on_chunk: &mut dyn FnMut(Vec<f32>) -> bool,
+) -> Result<()> {
+    core(cfg)?.synthesize_chunks(text, style_id, &cfg.voice, sample_rate, on_chunk)
+}
+
 /// Lists the voices. The first call initializes VOICEVOX CORE.
 pub fn styles(cfg: &Config) -> Result<Vec<Style>> {
     Ok(core(cfg)?.styles())
@@ -184,6 +196,7 @@ pub fn whisper_model(cfg: &Config, name: &str, progress: &dyn Fn(String)) -> Res
         &vec![0.0; WHISPER_SAMPLE_RATE as usize],
         &cfg.language,
         cfg.whisper_threads,
+        cfg.whisper_short_window,
     )?;
     cache.push(w.clone());
     Ok(w)
@@ -191,12 +204,21 @@ pub fn whisper_model(cfg: &Config, name: &str, progress: &dyn Fn(String)) -> Res
 
 impl Whisper {
     /// Transcribes 16 kHz mono samples spoken in `language`.
-    pub fn transcribe(&self, samples_16k: &[f32], language: &str, threads: u16) -> Result<String> {
+    /// `short_window` uses a shorter encoder window (see `audio_ctx`):
+    /// about twice as fast for short utterances.
+    pub fn transcribe(
+        &self,
+        samples_16k: &[f32],
+        language: &str,
+        threads: u16,
+        short_window: bool,
+    ) -> Result<String> {
         transcribe_with(
             &mut self.state.lock().unwrap(),
             samples_16k,
             language,
             threads,
+            short_window,
         )
     }
 
@@ -204,7 +226,8 @@ impl Whisper {
     /// with the detected language code (`en`, `ja`, ...).
     pub fn transcribe_detect(&self, samples_16k: &[f32], threads: u16) -> Result<(String, String)> {
         let mut state = self.state.lock().unwrap();
-        let text = transcribe_with(&mut state, samples_16k, "auto", threads)?;
+        // The full window: the short one is only tested with Japanese.
+        let text = transcribe_with(&mut state, samples_16k, "auto", threads, false)?;
         let lang = whisper_rs::get_lang_str(state.full_lang_id_from_state())
             .unwrap_or("")
             .to_string();
@@ -279,6 +302,23 @@ pub fn speech_seconds(samples_16k: &[f32], progress: &dyn Fn(String)) -> Result<
     Ok(windows as f32 * SILERO_WINDOW_S)
 }
 
+/// whisper's encoder always works on a 30 s window (1500 frames of 20 ms).
+/// Utterances are a few seconds long, so a shorter window is much faster:
+/// with kotoba-whisper on a GTX 1650, 15 s takes 0.5 s instead of 1.1 s.
+/// Windows close to the length of the audio make whisper repeat or drop
+/// words, and 10 s turned "うん" into "プン!"; 15 s, or the audio plus
+/// 3 s when longer, gave the same text as the full window on every test
+/// sentence.
+const SHORT_WINDOW_S: f32 = 15.0;
+const WINDOW_MARGIN_S: f32 = 3.0;
+
+/// Encoder frames for `samples` of 16 kHz audio with the short window.
+fn audio_ctx(samples: usize) -> i32 {
+    let secs = samples as f32 / WHISPER_SAMPLE_RATE as f32;
+    let window = SHORT_WINDOW_S.max(secs + WINDOW_MARGIN_S);
+    ((window * 50.0).ceil() as i32).min(1500)
+}
+
 /// Segments with a higher no-speech probability are dropped.
 const NO_SPEECH_PROB: f32 = 0.6;
 
@@ -287,6 +327,7 @@ fn transcribe_with(
     samples_16k: &[f32],
     language: &str,
     threads: u16,
+    short_window: bool,
 ) -> Result<String> {
     let threads = match threads {
         0 => std::thread::available_parallelism().map_or(4, |n| n.get().min(8)),
@@ -303,6 +344,10 @@ fn transcribe_with(
     params.set_print_progress(false);
     params.set_print_realtime(false);
     params.set_print_timestamps(false);
+
+    if short_window {
+        params.set_audio_ctx(audio_ctx(samples_16k.len()));
+    }
 
     // whisper needs at least ~1 s of audio; pad short utterances with silence.
     let min_len = WHISPER_SAMPLE_RATE as usize * 11 / 10;
@@ -416,6 +461,14 @@ fn clean_transcript(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_window_covers_the_audio() {
+        let sr = WHISPER_SAMPLE_RATE as usize;
+        assert_eq!(audio_ctx(sr), 750, "15 s for short utterances");
+        assert_eq!(audio_ctx(14 * sr), 850, "audio + 3 s");
+        assert_eq!(audio_ctx(40 * sr), 1500, "never above 30 s");
+    }
 
     #[test]
     fn styles_skip_non_talk() {

@@ -293,6 +293,9 @@ pub struct Config {
     pub whisper_model: String,
     /// whisper inference threads; 0 = automatic.
     pub whisper_threads: u16,
+    /// Use a 15 s encoder window instead of 30 s for the user's speech:
+    /// about twice as fast (see `engines::audio_ctx`).
+    pub whisper_short_window: bool,
     /// Use the GPU when this build supports one (CUDA / Vulkan builds).
     pub whisper_use_gpu: bool,
     /// GPU index when several are available (e.g. iGPU + discrete GPU).
@@ -320,6 +323,7 @@ impl Default for Config {
             voicevox_core_dir: None,
             open_jtalk_dict: None,
             voicevox_cpu_threads: 0,
+            whisper_short_window: true,
             whisper_model: DEFAULT_WHISPER_MODEL.into(),
             whisper_threads: 0,
             whisper_use_gpu: true,

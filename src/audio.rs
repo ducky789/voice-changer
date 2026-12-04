@@ -586,7 +586,12 @@ fn spawn_stt(
                     .ok();
             }
             let result = match whisper.as_ref() {
-                Some(w) => w.transcribe(&samples, &snapshot.language, snapshot.whisper_threads),
+                Some(w) => w.transcribe(
+                    &samples,
+                    &snapshot.language,
+                    snapshot.whisper_threads,
+                    snapshot.whisper_short_window,
+                ),
                 None => {
                     meters.pending.fetch_sub(1, Ordering::Relaxed);
                     continue;
@@ -650,72 +655,68 @@ fn spawn_tts(
             let snapshot = cfg.lock().unwrap().clone();
             meters.pending.fetch_add(1, Ordering::Relaxed);
             let synth_start = Instant::now();
-            let result = synthesize_job(&snapshot, job.id, &job.text, rate, &events);
-            let synth = synth_start.elapsed();
-            meters.pending.fetch_sub(1, Ordering::Relaxed);
-            let Speech {
-                text,
-                samples,
-                voice,
-            } = match result {
-                Ok(Some(r)) => r,
-                Ok(None) => continue,
-                Err(e) => {
-                    let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));
-                    continue;
-                }
-            };
-            if stale() {
-                continue;
-            }
-            let _ = events.send(Event::Spoken {
-                id: job.id,
-                text,
-                voice,
-                timing: timing_text(snapshot.vad.silence_ms, job.heard, synth),
-            });
-            let mut rest = &samples[..];
-            while !rest.is_empty() {
+            let mut started = false;
+            // Queues one piece of audio; the first one announces playback.
+            let mut play = |text: &str, voice: Option<String>, samples: Vec<f32>| -> bool {
                 if stop.load(Ordering::Relaxed) || stale() {
-                    break;
+                    return false;
                 }
-                let n = prod.push_slice(rest);
-                rest = &rest[n..];
-                if !rest.is_empty() {
-                    thread::sleep(Duration::from_millis(20));
+                if !started {
+                    started = true;
+                    let _ = events.send(Event::Spoken {
+                        id: job.id,
+                        text: text.to_string(),
+                        voice,
+                        timing: timing_text(
+                            snapshot.vad.silence_ms,
+                            job.heard,
+                            synth_start.elapsed(),
+                        ),
+                    });
                 }
+                let mut rest = &samples[..];
+                while !rest.is_empty() {
+                    if stop.load(Ordering::Relaxed) || stale() {
+                        return false;
+                    }
+                    let n = prod.push_slice(rest);
+                    rest = &rest[n..];
+                    if !rest.is_empty() {
+                        thread::sleep(Duration::from_millis(20));
+                    }
+                }
+                true
+            };
+            let result = synthesize_job(&snapshot, job.id, &job.text, rate, &events, &mut play);
+            meters.pending.fetch_sub(1, Ordering::Relaxed);
+            if let Err(e) = result {
+                let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));
             }
         }
     });
 }
 
-/// Audio ready to play.
-struct Speech {
-    /// The text that is spoken (the translation when translating).
-    text: String,
-    samples: Vec<f32>,
-    /// Name of a non-VOICEVOX voice.
-    voice: Option<String>,
-}
+/// Queues a piece of synthesized audio: (spoken text, name of a
+/// non-VOICEVOX voice, samples). Returns false to stop synthesizing.
+type Player<'a> = dyn FnMut(&str, Option<String>, Vec<f32>) -> bool + 'a;
 
 /// Synthesizes one utterance: with VOICEVOX, or, when translation is on,
-/// translated and spoken with the foreign-language voice. `None` when the
-/// translation came out empty.
+/// translated and spoken with the foreign-language voice. Each piece of
+/// audio goes to `play` as soon as it is ready.
 fn synthesize_job(
     cfg: &Config,
     id: u64,
     text: &str,
     rate: u32,
     events: &Sender<Event>,
-) -> Result<Option<Speech>> {
+    play: &mut Player<'_>,
+) -> Result<()> {
     let tc = &cfg.translate;
     if !tc.enabled || tc.target == cfg.language {
-        let samples = engines::synthesize(cfg, text, cfg.style_id, rate)?;
-        return Ok(Some(Speech {
-            text: text.to_string(),
-            samples,
-            voice: None,
-        }));
+        // In pieces: playback starts after the first few moras.
+        return engines::synthesize_chunks(cfg, text, cfg.style_id, rate, &mut |samples| {
+            play(text, None, samples)
+        });
     }
     if tc.target != "en" {
         bail!(
@@ -729,18 +730,15 @@ fn synthesize_job(
     let translated =
         translate::translator(cfg, &log)?.translate(text, &cfg.language, &tc.target)?;
     if translated.is_empty() {
-        return Ok(None);
+        return Ok(());
     }
     let _ = events.send(Event::Translated {
         id,
         text: translated.clone(),
     });
     let samples = foreign_tts::synthesize(cfg, &translated, rate)?;
-    Ok(Some(Speech {
-        text: translated,
-        samples,
-        voice: Some(foreign_tts::speaker_label(cfg)),
-    }))
+    play(&translated, Some(foreign_tts::speaker_label(cfg)), samples);
+    Ok(())
 }
 
 /// Loads the translation model and the foreign-language voice in the

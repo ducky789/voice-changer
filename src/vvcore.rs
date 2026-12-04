@@ -347,6 +347,57 @@ impl Core {
         voice: &VoiceParams,
         sample_rate: u32,
     ) -> Result<Vec<f32>> {
+        let mut query = self.audio_query(text, style_id)?;
+        engines::apply_voice(&mut query, voice, sample_rate)?;
+        self.synthesize_query(&query, style_id, sample_rate)
+    }
+
+    /// Synthesizes `text` in pieces of a few accent phrases and hands each
+    /// to `on_chunk` as soon as it is ready, so playback can start before
+    /// the whole sentence is synthesized. The accents and intonation come
+    /// from one query for the whole text. Stops early when `on_chunk`
+    /// returns false.
+    pub fn synthesize_chunks(
+        &self,
+        text: &str,
+        style_id: u32,
+        voice: &VoiceParams,
+        sample_rate: u32,
+        on_chunk: &mut dyn FnMut(Vec<f32>) -> bool,
+    ) -> Result<()> {
+        let mut query = self.audio_query(text, style_id)?;
+        engines::apply_voice(&mut query, voice, sample_rate)?;
+        let phrases = query["accent_phrases"]
+            .as_array()
+            .cloned()
+            .ok_or_else(|| anyhow!("audio query without accent_phrases"))?;
+        let shape: Vec<(usize, bool)> = phrases
+            .iter()
+            .map(|p| {
+                let moras = p["moras"].as_array().map_or(0, |m| m.len());
+                (moras, !p["pause_mora"].is_null())
+            })
+            .collect();
+        let groups = chunk_phrases(&shape);
+        let last = groups.len().saturating_sub(1);
+        for (i, range) in groups.into_iter().enumerate() {
+            let mut part = query.clone();
+            part["accent_phrases"] = Value::Array(phrases[range].to_vec());
+            // No silence where the pieces join.
+            if i > 0 {
+                part["prePhonemeLength"] = 0.0.into();
+            }
+            if i < last {
+                part["postPhonemeLength"] = 0.0.into();
+            }
+            if !on_chunk(self.synthesize_query(&part, style_id, sample_rate)?) {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn audio_query(&self, text: &str, style_id: u32) -> Result<Value> {
         self.ensure_loaded(style_id)?;
         let text_c = cstring(text)?;
         let mut query_ptr: *mut c_char = std::ptr::null_mut();
@@ -362,10 +413,11 @@ impl Core {
             },
             "failed to create audio query",
         )?;
-        let mut query: Value = serde_json::from_str(&self.api.take_json(query_ptr)?)?;
-        engines::apply_voice(&mut query, voice, sample_rate)?;
-        let query_c = cstring(&serde_json::to_string(&query)?)?;
+        Ok(serde_json::from_str(&self.api.take_json(query_ptr)?)?)
+    }
 
+    fn synthesize_query(&self, query: &Value, style_id: u32, sample_rate: u32) -> Result<Vec<f32>> {
+        let query_c = cstring(&serde_json::to_string(query)?)?;
         let mut len: usize = 0;
         let mut wav: *mut u8 = std::ptr::null_mut();
         // SAFETY: plain value constructor; then valid handles and out pointers.
@@ -390,6 +442,40 @@ impl Core {
         let (samples, rate) = dsp::decode_wav_mono(&bytes)?;
         Ok(dsp::resample(&samples, rate, sample_rate))
     }
+}
+
+/// Moras in the first piece: small, so that playback starts early.
+const FIRST_CHUNK_MORAS: usize = 6;
+/// Moras in the later pieces (each is synthesized while the previous one
+/// plays, at about a third of real time).
+const CHUNK_MORAS: usize = 20;
+
+/// Groups accent phrases, given as (moras, followed by a pause), into
+/// pieces: a piece ends at a pause once it has a few moras, or when it
+/// reaches its size. A short tail joins the previous piece.
+fn chunk_phrases(phrases: &[(usize, bool)]) -> Vec<std::ops::Range<usize>> {
+    let mut groups: Vec<std::ops::Range<usize>> = Vec::new();
+    let (mut start, mut moras) = (0, 0);
+    for (i, &(m, pause)) in phrases.iter().enumerate() {
+        moras += m;
+        let target = if groups.is_empty() {
+            FIRST_CHUNK_MORAS
+        } else {
+            CHUNK_MORAS
+        };
+        if moras >= target || (pause && moras >= 4) {
+            groups.push(start..i + 1);
+            start = i + 1;
+            moras = 0;
+        }
+    }
+    if start < phrases.len() {
+        match groups.last_mut() {
+            Some(g) if moras < 4 => g.end = phrases.len(),
+            _ => groups.push(start..phrases.len()),
+        }
+    }
+    groups
 }
 
 static CORE: OnceLock<std::result::Result<Core, String>> = OnceLock::new();
@@ -421,6 +507,33 @@ fn merge_speakers(styles: Vec<Style>) -> Vec<Style> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn chunks_start_small_and_break_at_pauses() {
+        // 今日は(3) ちょっと(3) 声の(3) 調子が(3) 悪いので(5、) チャットで(4) ...
+        let p = [
+            (3, false),
+            (3, false),
+            (3, false),
+            (3, false),
+            (5, true),
+            (4, false),
+            (5, false),
+            (6, false),
+            (2, false),
+        ];
+        let g = chunk_phrases(&p);
+        assert_eq!(g[0], 0..2, "first piece: 6 moras");
+        assert_eq!(g[1], 2..5, "ends at the pause");
+        assert_eq!(g.last().unwrap().end, p.len());
+        // Every phrase in exactly one piece, in order.
+        let flat: Vec<usize> = g.iter().flat_map(|r| r.clone()).collect();
+        assert_eq!(flat, (0..p.len()).collect::<Vec<_>>());
+        // A short tail joins the previous piece.
+        assert_eq!(chunk_phrases(&[(6, false), (2, false)]), vec![0..2]);
+        assert_eq!(chunk_phrases(&[(2, false)]), vec![0..1]);
+        assert!(chunk_phrases(&[]).is_empty());
+    }
 
     #[test]
     fn merge_keeps_speaker_groups() {

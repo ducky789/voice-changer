@@ -241,7 +241,12 @@ fn transcribe(config: &Config, path: &std::path::Path) -> Result<()> {
     let whisper = engines::whisper(config, &|msg| eprintln!("{msg}"))?;
     eprintln!("{}: ready in {:.2?}", whisper.label(), started.elapsed());
     let started = std::time::Instant::now();
-    let text = whisper.transcribe(&samples, &config.language, config.whisper_threads)?;
+    let text = whisper.transcribe(
+        &samples,
+        &config.language,
+        config.whisper_threads,
+        config.whisper_short_window,
+    )?;
     eprintln!(
         "{:.2}s of audio in {:.2?}",
         samples.len() as f32 / engines::WHISPER_SAMPLE_RATE as f32,
