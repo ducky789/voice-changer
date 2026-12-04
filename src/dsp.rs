@@ -159,6 +159,78 @@ impl Vad {
     }
 }
 
+/// Levels of the input in frequency bands: what the spectrum view shows.
+pub struct SpectrumAnalyzer {
+    fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
+    window: Vec<f32>,
+    buf: Vec<rustfft::num_complex::Complex<f32>>,
+}
+
+/// FFT size of the spectrum view (43 ms at 48 kHz).
+pub const SPECTRUM_FFT: usize = 2048;
+
+impl Default for SpectrumAnalyzer {
+    fn default() -> Self {
+        let n = SPECTRUM_FFT;
+        let fft = rustfft::FftPlanner::new().plan_fft_forward(n);
+        // Hann window.
+        let window = (0..n)
+            .map(|i| 0.5 - 0.5 * (2.0 * std::f32::consts::PI * i as f32 / n as f32).cos())
+            .collect();
+        Self {
+            fft,
+            window,
+            buf: vec![Default::default(); n],
+        }
+    }
+}
+
+/// `count` band edges spaced evenly on a log scale from `lo` to `hi` Hz.
+pub fn log_bands(lo: f32, hi: f32, count: usize) -> Vec<(f32, f32)> {
+    let ratio = (hi / lo).powf(1.0 / count as f32);
+    (0..count)
+        .map(|i| (lo * ratio.powi(i as i32), lo * ratio.powi(i as i32 + 1)))
+        .collect()
+}
+
+impl SpectrumAnalyzer {
+    /// Level (dBFS of a sine with the same energy) in each band of the
+    /// last `SPECTRUM_FFT` samples. `None` with fewer samples than that.
+    pub fn band_levels(
+        &mut self,
+        samples: &[f32],
+        rate: u32,
+        bands: &[(f32, f32)],
+    ) -> Option<Vec<f32>> {
+        let n = SPECTRUM_FFT;
+        let samples = samples.get(samples.len().checked_sub(n)?..)?;
+        for ((b, &s), &w) in self.buf.iter_mut().zip(samples).zip(&self.window) {
+            *b = rustfft::num_complex::Complex::new(s * w, 0.0);
+        }
+        self.fft.process(&mut self.buf);
+        let bin_hz = rate as f32 / n as f32;
+        // A full scale sine gives |X| = n / 4 with the Hann window.
+        let scale = 4.0 / n as f32;
+        let power = |k: usize| (self.buf[k].norm() * scale).powi(2);
+        Some(
+            bands
+                .iter()
+                .map(|&(lo, hi)| {
+                    let (a, b) = ((lo / bin_hz).ceil() as usize, (hi / bin_hz).ceil() as usize);
+                    let b = b.min(n / 2);
+                    let p = if a < b {
+                        (a..b).map(power).fold(0.0, f32::max)
+                    } else {
+                        // Band narrower than a bin: the nearest bin.
+                        power((((lo + hi) / 2.0 / bin_hz).round() as usize).min(n / 2))
+                    };
+                    10.0 * p.max(1e-12).log10()
+                })
+                .collect(),
+        )
+    }
+}
+
 /// RBJ biquad low-pass filter.
 struct Biquad {
     b0: f32,
@@ -363,6 +435,26 @@ mod tests {
         signal.extend(vec![0.0; sr as usize]);
         assert_eq!(feed(&mut vad, &signal, &cfg).len(), 1);
         assert_eq!(vad.threshold_db(), cfg.threshold_db);
+    }
+
+    #[test]
+    fn spectrum_finds_a_tone() {
+        let sr = 48000;
+        let bands = log_bands(80.0, 8000.0, 40);
+        let mut a = SpectrumAnalyzer::default();
+        // 1.5 kHz (exactly bin 64) at -6 dBFS.
+        let tone: Vec<f32> = (0..SPECTRUM_FFT)
+            .map(|i| 0.5 * (2.0 * std::f32::consts::PI * 1500.0 * i as f32 / sr as f32).sin())
+            .collect();
+        let levels = a.band_levels(&tone, sr, &bands).unwrap();
+        let loudest = (0..levels.len())
+            .max_by(|&i, &j| levels[i].total_cmp(&levels[j]))
+            .unwrap();
+        let (lo, hi) = bands[loudest];
+        assert!(lo <= 1500.0 && 1500.0 < hi, "{lo}..{hi}");
+        assert!((levels[loudest] + 6.0).abs() < 1.5, "{}", levels[loudest]);
+        assert!(levels[0] < -60.0, "{}", levels[0]);
+        assert!(a.band_levels(&tone[..100], sr, &bands).is_none());
     }
 
     #[test]

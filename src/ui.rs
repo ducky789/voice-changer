@@ -6,7 +6,7 @@ use ratatui::style::{Color, Modifier, Style, Stylize};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use tui_chart::{Axis, LineChart, Oscilloscope, Series};
+use tui_chart::Spectrum;
 
 use crate::app::{App, Focus, PARAMS};
 use crate::audio::{DeviceEntry, Level};
@@ -38,7 +38,7 @@ pub fn draw(f: &mut Frame, app: &App) {
         (c.input_device.clone(), c.output_device.clone(), c.style_id)
     };
     match app.focus {
-        Focus::Wave => draw_wave(f, app, page),
+        Focus::Wave => draw_spectrum(f, app, page),
         Focus::Input => draw_devices(
             f,
             app,
@@ -177,96 +177,84 @@ fn draw_menu(f: &mut Frame, app: &App, area: Rect) {
     );
 }
 
-/// Maps an amplitude to -1..1 on a log scale, so that quiet speech is
-/// still visible: `WAVE_FLOOR_DB` and below are 0, full scale is 1.
-fn wave_scale(a: f32) -> f64 {
-    let db = 20.0 * a.abs().max(1e-6).log10();
-    let v = ((db - WAVE_FLOOR_DB) / -WAVE_FLOOR_DB).clamp(0.0, 1.0) as f64;
-    v.copysign(a as f64)
+/// Column of each bar as `tui_chart::Spectrum` lays out `n` bars in
+/// `width` columns (so that labels line up with the bars).
+fn spectrum_columns(n: usize, width: usize) -> Vec<usize> {
+    if n == 0 || width == 0 {
+        return Vec::new();
+    }
+    let (mut bw, mut gap) = (((width + 1) / n).saturating_sub(1).max(1), 1);
+    if n * bw + (n - 1) * gap > width {
+        bw = 1;
+        gap = usize::from(n * 2 - 1 <= width);
+    }
+    let shown = n.min((width + gap) / (bw + gap));
+    let used = shown * bw + shown.saturating_sub(1) * gap;
+    let x0 = (width - used) / 2;
+    (0..shown).map(|i| x0 + i * (bw + gap)).collect()
 }
 
-const WAVE_FLOOR_DB: f32 = -60.0;
-
-fn draw_wave(f: &mut Frame, app: &App, area: Rect) {
-    let running = app.running();
-    let frames: Vec<crate::audio::WaveFrame> = {
-        let wave = app.meters.wave.lock().unwrap();
-        // About one frame (20 ms) per braille dot column.
-        let n = (area.width.saturating_sub(2) as usize * 2).min(wave.len());
-        wave.iter().skip(wave.len() - n).copied().collect()
-    };
-    let secs = frames.len() as f64 * 0.02;
-    let title = format!("入力の波形(直近 {secs:.1} 秒、対数表示)");
-    if !running || frames.len() < 2 {
-        let text = if running {
-            "マイクの音を待っています…"
-        } else {
-            "Space で変換を開始すると、マイクの波形がここに表示されます"
+/// Frequency labels under the bars.
+fn spectrum_labels(bands: &[(f32, f32)], width: usize) -> String {
+    let cols = spectrum_columns(bands.len(), width);
+    let mut line = vec![' '; width];
+    for (hz, text) in [
+        (100.0, "100"),
+        (200.0, "200"),
+        (500.0, "500"),
+        (1000.0, "1k"),
+        (2000.0, "2k"),
+        (4000.0, "4k"),
+        (7000.0, "7kHz"),
+    ] {
+        let Some(i) = bands.iter().position(|&(lo, hi)| lo <= hz && hz < hi) else {
+            continue;
         };
+        let Some(&x) = cols.get(i) else {
+            continue;
+        };
+        for (k, c) in text.chars().enumerate() {
+            if let Some(slot) = line.get_mut(x + k) {
+                *slot = c;
+            }
+        }
+    }
+    line.into_iter().collect()
+}
+
+fn draw_spectrum(f: &mut Frame, app: &App, area: Rect) {
+    let ordering = std::sync::atomic::Ordering::Relaxed;
+    let state = if !app.running() {
+        "停止中".to_string()
+    } else if app.meters.playing.load(ordering) && app.config().vad.half_duplex {
+        "読み上げ中(マイクは無視)".to_string()
+    } else if app.meters.vad_active.load(ordering) {
+        "● 発話中".to_string()
+    } else {
+        "待機".to_string()
+    };
+    let title = format!("いまの音の分布(周波数ごとの強さ) {state}");
+    let outer = block(&title, page_focused(app, Focus::Wave));
+    let inner = outer.inner(area);
+    f.render_widget(outer, area);
+    if !app.running() {
         f.render_widget(
-            Paragraph::new(text)
-                .dark_gray()
-                .block(block(&title, page_focused(app, Focus::Wave))),
-            area,
+            Paragraph::new("Space で変換を開始すると、マイクの音の周波数分布がここに表示されます")
+                .dark_gray(),
+            inner,
         );
         return;
     }
-    let [top, bottom] =
-        Layout::vertical([Constraint::Percentage(62), Constraint::Percentage(38)]).areas(area);
-    let last = *frames.last().unwrap();
-
-    // tui-chart's oscilloscope draws one trace: alternating each frame's
-    // minimum and maximum fills the envelope of the waveform.
-    let color = if last.ignored {
-        Color::DarkGray
-    } else if last.speech {
-        Color::Green
-    } else {
-        Color::Cyan
-    };
-    let scope = Oscilloscope::new(
-        frames
-            .iter()
-            .flat_map(|w| [wave_scale(w.min), wave_scale(w.max)]),
-    )
-    .color(color)
-    .block(block(&title, false));
-    f.render_widget(scope, top);
-
-    let n = frames.len() as f64;
-    let x = |i: usize| (i as f64 - n + 1.0) * 0.02;
-    let level = Series::new("音量")
-        .data(
-            frames
-                .iter()
-                .enumerate()
-                .map(|(i, w)| (x(i), w.db.max(METER_MIN_DB) as f64)),
-        )
-        .color(color);
-    let threshold = Series::new("しきい値")
-        .data(
-            frames
-                .iter()
-                .enumerate()
-                .map(|(i, w)| (x(i), w.threshold as f64)),
-        )
-        .color(Color::Yellow);
-    let state = if last.ignored {
-        "読み上げ中は無視"
-    } else if last.speech {
-        "発話中"
-    } else {
-        "待機"
-    };
-    let level_title = format!(
-        "音量 {:.0} dB / しきい値 {:.0} dB({state})",
-        last.db, last.threshold
+    let [bars, labels] = Layout::vertical([Constraint::Min(2), Constraint::Length(1)]).areas(inner);
+    let sp = &app.spectrum;
+    f.render_widget(
+        Spectrum::new(sp.bars.iter().copied()).peaks(sp.peaks.iter().copied()),
+        bars,
     );
-    let chart = LineChart::new(vec![level, threshold])
-        .x_axis(Axis::new().bounds(x(0), 0.0))
-        .y_axis(Axis::new().bounds(METER_MIN_DB as f64, 0.0))
-        .block(block(&level_title, false));
-    f.render_widget(chart, bottom);
+    f.render_widget(
+        Paragraph::new(spectrum_labels(&sp.bands, labels.width as usize)).dark_gray(),
+        labels,
+    );
 }
 
 fn list_state(selected: usize) -> ListState {
@@ -653,4 +641,25 @@ fn draw_help(f: &mut Frame) {
     );
     f.render_widget(Clear, rect);
     f.render_widget(Paragraph::new(text).block(block("ヘルプ", true)), rect);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn labels_line_up_with_bars() {
+        let bands = crate::dsp::log_bands(80.0, 8000.0, 40);
+        let cols = spectrum_columns(40, 119);
+        assert_eq!(cols.len(), 40);
+        assert_eq!(cols[1] - cols[0], 3);
+        let line = spectrum_labels(&bands, 119);
+        let i = bands
+            .iter()
+            .position(|&(lo, hi)| lo <= 1000.0 && 1000.0 < hi)
+            .unwrap();
+        assert_eq!(&line[cols[i]..cols[i] + 2], "1k");
+        // Narrow panels squeeze or drop bars but never overflow.
+        assert!(spectrum_columns(40, 30).iter().all(|&x| x < 30));
+    }
 }

@@ -19,7 +19,7 @@ const MAX_LOG: usize = 500;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 /// The pages of the side menu; the selected one fills the right side.
 pub enum Focus {
-    /// Live waveform and level graph (the start page).
+    /// Live spectrum of the input (the start page).
     Wave,
     Input,
     Output,
@@ -38,7 +38,7 @@ impl Focus {
 
     pub fn label(self) -> &'static str {
         match self {
-            Focus::Wave => "波形",
+            Focus::Wave => "音の分布",
             Focus::Input => "入力デバイス",
             Focus::Output => "出力デバイス",
             Focus::Voice => "ボイス",
@@ -286,7 +286,58 @@ const CLIP_WARN_FRAMES: u64 = 5;
 /// Minimum time between two clipping warnings.
 const CLIP_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Spectrum view: bands from `SPECTRUM_LO` to `SPECTRUM_HI` Hz (the range
+/// of the voice), shown from `SPECTRUM_FLOOR_DB` to `SPECTRUM_TOP_DB`.
+pub const SPECTRUM_BANDS: usize = 40;
+pub const SPECTRUM_LO: f32 = 80.0;
+pub const SPECTRUM_HI: f32 = 8000.0;
+const SPECTRUM_FLOOR_DB: f32 = -90.0;
+const SPECTRUM_TOP_DB: f32 = -10.0;
+
+/// Spectrum bars and their peak caps (0..1), updated every UI frame.
+pub struct SpectrumView {
+    analyzer: dsp::SpectrumAnalyzer,
+    pub bands: Vec<(f32, f32)>,
+    pub bars: Vec<f64>,
+    pub peaks: Vec<f64>,
+}
+
+impl Default for SpectrumView {
+    fn default() -> Self {
+        Self {
+            analyzer: dsp::SpectrumAnalyzer::default(),
+            bands: dsp::log_bands(SPECTRUM_LO, SPECTRUM_HI, SPECTRUM_BANDS),
+            bars: vec![0.0; SPECTRUM_BANDS],
+            peaks: vec![0.0; SPECTRUM_BANDS],
+        }
+    }
+}
+
+impl SpectrumView {
+    /// Analyzes the latest input. Bars rise at once and fall smoothly;
+    /// peak caps fall slower.
+    fn update(&mut self, meters: &Meters, running: bool) {
+        let levels = if running {
+            let recent = meters.recent.lock().unwrap();
+            let samples: Vec<f32> = recent.samples.iter().copied().collect();
+            self.analyzer
+                .band_levels(&samples, recent.rate, &self.bands)
+        } else {
+            None
+        };
+        for i in 0..self.bars.len() {
+            let v = levels.as_ref().map_or(0.0, |l| {
+                ((l[i] - SPECTRUM_FLOOR_DB) / (SPECTRUM_TOP_DB - SPECTRUM_FLOOR_DB)).clamp(0.0, 1.0)
+                    as f64
+            });
+            self.bars[i] = v.max(self.bars[i] - 0.06);
+            self.peaks[i] = self.bars[i].max(self.peaks[i] - 0.012);
+        }
+    }
+}
+
 pub struct App {
+    pub spectrum: SpectrumView,
     /// When the input clipping warning was last shown.
     last_clip_warn: Option<std::time::Instant>,
     /// `meters.clipped_frames` at the last check, and when that was.
@@ -346,6 +397,7 @@ impl App {
             last_clip_warn: None,
             clipped_seen: 0,
             clip_window: None,
+            spectrum: SpectrumView::default(),
             transcript: VecDeque::new(),
             subtitles: VecDeque::new(),
             meters: Arc::new(Meters::default()),
@@ -496,6 +548,8 @@ impl App {
             audio::spawn_translate_init(self.cfg.clone(), self.events_tx.clone());
         }
         self.check_clipping();
+        let running = self.running();
+        self.spectrum.update(&self.meters, running);
         let (inp, out) = self.meters.take_peaks();
         // While converting, show the level the VAD compares with its
         // threshold (frame RMS); otherwise the input peak.
@@ -508,7 +562,7 @@ impl App {
         if self.running() {
             return;
         }
-        self.meters.wave.lock().unwrap().clear();
+        self.meters.recent.lock().unwrap().samples.clear();
         match Session::start(
             self.cfg.clone(),
             self.meters.clone(),
