@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, Focus, PARAMS};
+use crate::app::{App, Focus, PARAMS, TEXT_PARAMS};
 use crate::audio::{DeviceEntry, Level};
 
 const METER_MIN_DB: f32 = -70.0;
@@ -66,7 +66,9 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_logs(f, app, logs);
     draw_input(f, app, input);
 
-    let keys = if app.editing {
+    let keys = if app.editing_param.is_some() {
+        " Enter:決定  Esc:取り消し"
+    } else if app.editing {
         " Enter:読み上げ  Esc:入力終了"
     } else if app.in_menu {
         " Space:開始/停止 ↑↓:メニュー Enter/→:開く 1-5:ページ i:文字入力 t:翻訳 e:字幕 x:再生中止 m:ミュート ?:ヘルプ q:終了"
@@ -406,6 +408,19 @@ fn draw_params(f: &mut Frame, app: &App, area: Rect) {
             );
             ListItem::new(Line::from(vec![Span::raw(label), value]))
         })
+        .chain(TEXT_PARAMS.iter().map(|p| {
+            let pad = 12usize.saturating_sub(Line::raw(p.label).width());
+            let value = (p.get)(&cfg);
+            let value = if value.is_empty() {
+                Span::styled(" (Enter で入力)", Style::new().dark_gray())
+            } else {
+                Span::raw(format!(" {value}"))
+            };
+            ListItem::new(Line::from(vec![
+                Span::raw(format!("{}{}", p.label, " ".repeat(pad))),
+                value,
+            ]))
+        }))
         .collect();
     let list = List::new(items)
         .block(block("設定", page_focused(app, Focus::Params)))
@@ -635,7 +650,11 @@ fn draw_logs(f: &mut Frame, app: &App, area: Rect) {
 }
 
 fn draw_input(f: &mut Frame, app: &App, area: Rect) {
-    let b = block("文字入力 (i)", app.editing);
+    let title = match &app.editing_param {
+        Some((i, _)) => format!("{} の編集", TEXT_PARAMS[*i].label),
+        None => "文字入力 (i)".into(),
+    };
+    let b = block(&title, app.editing);
     let text = if app.editing || !app.input_text.is_empty() {
         Line::from(vec![Span::raw("> "), Span::raw(app.input_text.clone())])
     } else {

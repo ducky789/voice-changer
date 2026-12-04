@@ -175,7 +175,7 @@ impl Drop for Irodori {
 
 impl Irodori {
     fn open(api: &'static Api, cfg: &IrodoriConfig, progress: &dyn Fn(String)) -> Result<Self> {
-        check_reference(cfg)?;
+        let reference = reference(cfg)?;
         let (model, codec) = model_files(cfg, progress)?;
         progress(format!("Irodori-TTS を読み込んでいます: {}", model.display()));
         let threads = match cfg.threads {
@@ -256,7 +256,7 @@ impl Irodori {
                 let text = CString::new(cfg.instruct.trim())?;
                 (this.api.set_instruct)(session, text.as_ptr());
             }
-            if let Some(reference) = &cfg.reference {
+            if let Some(reference) = reference {
                 let path = cstring(reference)?;
                 if (this.api.set_voice)(session, path.as_ptr(), std::ptr::null()) != 0 {
                     bail!(
@@ -444,36 +444,29 @@ fn sentences(text: &str) -> Vec<String> {
     out
 }
 
-/// Rejects a reference voice the configured model cannot use, before the
-/// model is downloaded or loaded. The VoiceDesign GGUFs are published with
-/// a decoder-only codec, so cloning fails there; the voice is described
-/// with `instruct` instead. A custom `codec` is left to CrispASR to judge.
-fn check_reference(cfg: &IrodoriConfig) -> Result<()> {
-    let Some(reference) = &cfg.reference else {
-        return Ok(());
+/// The reference voice to imitate, checked before the model is
+/// downloaded or loaded. A VoiceDesign model takes its voice from
+/// `instruct` and ignores the reference: its published codec has no
+/// encoder, so cloning would fail. A custom `codec` is left to CrispASR.
+fn reference(cfg: &IrodoriConfig) -> Result<Option<&Path>> {
+    let Some(reference) = cfg.reference.as_deref() else {
+        return Ok(None);
     };
-    if cfg.codec.is_none()
-        && let Some(m) = model_info(&cfg.model).filter(|m| m.voice_design)
-    {
-        let alt = MODELS.iter().find(|m| !m.voice_design).map_or("", |m| m.name);
-        bail!(
-            "the {} model cannot use a reference voice ({}): its codec has no encoder. \
-             Set irodori.model = \"{alt}\" to imitate the reference, or remove \
-             irodori.reference and describe the voice with irodori.instruct",
-            m.name,
-            reference.display()
-        );
+    if cfg.codec.is_none() && model_info(&cfg.model).is_some_and(|m| m.voice_design) {
+        return Ok(None);
     }
     if !reference.is_file() {
         bail!("the reference voice {} does not exist", reference.display());
     }
-    Ok(())
+    Ok(Some(reference))
 }
 
 /// Display label of the configured voice.
 pub fn voice_label(cfg: &IrodoriConfig) -> String {
     let model = model_info(&cfg.model).map_or("custom", |m| m.label);
-    if cfg.reference.is_some() {
+    if model_info(&cfg.model).is_some_and(|m| m.voice_design) {
+        format!("Irodori {model} (説明文)")
+    } else if reference(cfg).is_ok_and(|r| r.is_some()) {
         format!("Irodori {model} (参照音声)")
     } else {
         format!("Irodori {model}")
@@ -485,7 +478,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reference_rejected_for_voice_design() {
+    fn reference_ignored_by_voice_design() {
         let wav = std::env::temp_dir().join("vvc-irodori-ref-test.wav");
         std::fs::write(&wav, b"").unwrap();
         let mut cfg = IrodoriConfig {
@@ -493,15 +486,13 @@ mod tests {
             reference: Some(wav.clone()),
             ..Default::default()
         };
-        let err = check_reference(&cfg).unwrap_err().to_string();
-        assert!(err.contains("500m-v3"), "{err}");
+        assert_eq!(reference(&cfg).unwrap(), None);
         cfg.model = "500m-v3".into();
-        assert!(check_reference(&cfg).is_ok());
+        assert_eq!(reference(&cfg).unwrap(), Some(wav.as_path()));
         cfg.reference = Some(wav.with_extension("missing"));
-        assert!(check_reference(&cfg).is_err());
+        assert!(reference(&cfg).is_err());
         cfg.reference = None;
-        cfg.model = "600m-v3-voicedesign".into();
-        assert!(check_reference(&cfg).is_ok());
+        assert_eq!(reference(&cfg).unwrap(), None);
         std::fs::remove_file(wav).ok();
     }
 

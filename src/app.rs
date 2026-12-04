@@ -101,6 +101,19 @@ fn fmt_signed(v: f64) -> String {
     format!("{v:+.2}")
 }
 
+/// A setting typed as text, listed on the settings page after `PARAMS`.
+pub struct TextParam {
+    pub label: &'static str,
+    pub get: fn(&Config) -> String,
+    pub set: fn(&mut Config, String),
+}
+
+pub const TEXT_PARAMS: &[TextParam] = &[TextParam {
+    label: "Irodori説明文",
+    get: |c| c.irodori.instruct.clone(),
+    set: |c, v| c.irodori.instruct = v,
+}];
+
 pub const PARAMS: &[ParamSpec] = &[
     ParamSpec {
         label: "話速",
@@ -255,7 +268,7 @@ pub const PARAMS: &[ParamSpec] = &[
         fmt: |v| formant::VOICES[v as usize].1.into(),
     },
     ParamSpec {
-        label: "Irodoriモデル",
+        label: "Irodoriの声",
         min: 0.0,
         max: (crate::irodori::MODELS.len() - 1) as f64,
         step: 1.0,
@@ -267,7 +280,13 @@ pub const PARAMS: &[ParamSpec] = &[
                 .unwrap_or(0) as f64
         },
         set: |c, v| c.irodori.model = crate::irodori::MODELS[v as usize].name.into(),
-        fmt: |v| crate::irodori::MODELS[v as usize].label.into(),
+        fmt: |v| {
+            if crate::irodori::MODELS[v as usize].voice_design {
+                "説明文(600M)".into()
+            } else {
+                "参照WAV(500M)".into()
+            }
+        },
     },
     ParamSpec {
         label: "Irodori話速",
@@ -443,6 +462,9 @@ pub struct App {
     pub logs: VecDeque<LogLine>,
     pub editing: bool,
     pub input_text: String,
+    /// While editing a `TEXT_PARAMS` entry: its index, and the text that
+    /// was being typed to speak (restored afterwards).
+    pub editing_param: Option<(usize, String)>,
     pub show_help: bool,
     pub quit: bool,
     /// `None` while loading.
@@ -484,6 +506,7 @@ impl App {
             logs: VecDeque::new(),
             editing: false,
             input_text: String::new(),
+            editing_param: None,
             show_help: false,
             quit: false,
             voicevox_ok: None,
@@ -730,7 +753,7 @@ impl App {
             Focus::Input => self.inputs.len() + 1,
             Focus::Output => self.outputs.len() + 1,
             Focus::Voice => self.styles.len(),
-            Focus::Params => PARAMS.len(),
+            Focus::Params => PARAMS.len() + TEXT_PARAMS.len(),
         }
     }
 
@@ -781,6 +804,7 @@ impl App {
                     audio::spawn_voice_warmup(self.cfg.clone());
                 }
             }
+            Focus::Params if row >= PARAMS.len() => self.edit_param(row - PARAMS.len()),
             Focus::Params => self.adjust(1.0),
         }
     }
@@ -789,7 +813,9 @@ impl App {
         if self.focus != Focus::Params {
             return;
         }
-        let spec = &PARAMS[self.cursor[3]];
+        let Some(spec) = PARAMS.get(self.cursor[3]) else {
+            return;
+        };
         let mut c = self.config();
         let current = (spec.get)(&c);
         let v = if spec.is_toggle() {
@@ -798,7 +824,7 @@ impl App {
             ((current + spec.step * steps) / spec.step).round() * spec.step
         };
         (spec.set)(&mut c, v.clamp(spec.min, spec.max));
-        let reload = matches!(spec.label, "合成エンジン" | "Irodoriモデル")
+        let reload = matches!(spec.label, "合成エンジン" | "Irodoriの声")
             && (spec.get)(&c) != current
             && c.tts_engine == TtsEngine::Irodori;
         drop(c);
@@ -808,9 +834,42 @@ impl App {
     }
 
     fn reset_param(&mut self) {
-        if self.focus == Focus::Params {
-            let spec = &PARAMS[self.cursor[3]];
+        if self.focus == Focus::Params
+            && let Some(spec) = PARAMS.get(self.cursor[3])
+        {
             (spec.set)(&mut self.config(), spec.default);
+        }
+    }
+
+    /// Opens the text input on a `TEXT_PARAMS` entry.
+    fn edit_param(&mut self, i: usize) {
+        let value = (TEXT_PARAMS[i].get)(&self.config());
+        let typed = std::mem::replace(&mut self.input_text, value);
+        self.editing_param = Some((i, typed));
+        self.editing = true;
+    }
+
+    /// Ends editing a `TEXT_PARAMS` entry, storing the text if `keep`.
+    fn finish_param(&mut self, keep: bool) {
+        let Some((i, typed)) = self.editing_param.take() else {
+            return;
+        };
+        self.editing = false;
+        let value = std::mem::replace(&mut self.input_text, typed);
+        if !keep {
+            return;
+        }
+        let spec = &TEXT_PARAMS[i];
+        let value = value.trim().to_string();
+        let reload = {
+            let mut c = self.config();
+            let changed = (spec.get)(&c) != value;
+            (spec.set)(&mut c, value.clone());
+            changed && c.tts_engine == TtsEngine::Irodori
+        };
+        self.log(Level::Info, "設定", format!("{}: {value}", spec.label));
+        if reload {
+            audio::spawn_irodori_init(self.cfg.clone(), self.events_tx.clone());
         }
     }
 
@@ -889,6 +948,18 @@ impl App {
     pub fn on_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.quit = true;
+            return;
+        }
+        if self.editing_param.is_some() {
+            match key.code {
+                KeyCode::Enter => self.finish_param(true),
+                KeyCode::Esc => self.finish_param(false),
+                KeyCode::Backspace => {
+                    self.input_text.pop();
+                }
+                KeyCode::Char(c) => self.input_text.push(c),
+                _ => {}
+            }
             return;
         }
         if self.editing {
