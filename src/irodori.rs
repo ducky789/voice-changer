@@ -399,17 +399,17 @@ fn check_reference(cfg: &IrodoriConfig) -> Result<()> {
     let Some(reference) = &cfg.reference else {
         return Ok(());
     };
-    if cfg.codec.is_none() {
-        if let Some(m) = model_info(&cfg.model).filter(|m| m.voice_design) {
-            let alt = MODELS.iter().find(|m| !m.voice_design).map_or("", |m| m.name);
-            bail!(
-                "the {} model cannot use a reference voice ({}): its codec has no encoder. \
-                 Set irodori.model = \"{alt}\" to imitate the reference, or remove \
-                 irodori.reference and describe the voice with irodori.instruct",
-                m.name,
-                reference.display()
-            );
-        }
+    if cfg.codec.is_none()
+        && let Some(m) = model_info(&cfg.model).filter(|m| m.voice_design)
+    {
+        let alt = MODELS.iter().find(|m| !m.voice_design).map_or("", |m| m.name);
+        bail!(
+            "the {} model cannot use a reference voice ({}): its codec has no encoder. \
+             Set irodori.model = \"{alt}\" to imitate the reference, or remove \
+             irodori.reference and describe the voice with irodori.instruct",
+            m.name,
+            reference.display()
+        );
     }
     if !reference.is_file() {
         bail!("the reference voice {} does not exist", reference.display());
