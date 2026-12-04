@@ -289,6 +289,16 @@ pub const PARAMS: &[ParamSpec] = &[
         },
     },
     ParamSpec {
+        label: "Irodori声の種",
+        min: 1.0,
+        max: 9999.0,
+        step: 1.0,
+        default: 1.0,
+        get: |c| c.irodori.seed as f64,
+        set: |c, v| c.irodori.seed = v as u64,
+        fmt: |v| format!("{v:.0}"),
+    },
+    ParamSpec {
         label: "Irodori話速",
         min: 0.0,
         max: 15.0,
@@ -824,7 +834,10 @@ impl App {
             ((current + spec.step * steps) / spec.step).round() * spec.step
         };
         (spec.set)(&mut c, v.clamp(spec.min, spec.max));
-        let reload = matches!(spec.label, "合成エンジン" | "Irodoriの声")
+        let reload = matches!(
+            spec.label,
+            "合成エンジン" | "Irodoriの声" | "Irodori声の種"
+        )
             && (spec.get)(&c) != current
             && c.tts_engine == TtsEngine::Irodori;
         drop(c);

@@ -154,7 +154,8 @@ pub struct IrodoriConfig {
     /// Flow-matching steps: fewer is faster and rougher (the model's
     /// default is 40).
     pub steps: u32,
-    /// Random seed; a fixed one keeps the invented voice the same.
+    /// Random seed of the generated voice (1 or more): a fixed one gives
+    /// the same voice for the same text; another seed, another speaker.
     pub seed: u64,
     pub use_gpu: bool,
     /// Vulkan's integer dot product kernels. Off: on a GTX 1650 they make
