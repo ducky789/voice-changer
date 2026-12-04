@@ -545,8 +545,13 @@ fn spawn_stt(
 ) {
     thread::spawn(move || {
         let mut whisper = None;
+        let mut check_failed = false;
         for samples in rx {
             let snapshot = cfg.lock().unwrap().clone();
+            if !voice_found(&snapshot, &samples, &events, &mut check_failed) {
+                meters.pending.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
             if let Some(dir) = std::env::var_os("VVCHANGER_DUMP_DIR") {
                 // Debug aid: keep the audio that is sent to whisper.
                 let name = format!("utterance-{}.wav", chrono::Local::now().format("%H%M%S%3f"));
@@ -758,12 +763,58 @@ pub fn spawn_voicevox_init(cfg: Arc<Mutex<Config>>, events: Sender<Event>) {
 }
 
 /// Loads (and if needed downloads) the whisper model in the background.
+/// Whether an utterance holds a voice (Silero VAD), so that noise does not
+/// reach whisper. When the check cannot run, it warns once and lets the
+/// utterance through.
+pub(crate) fn voice_found(
+    cfg: &Config,
+    samples_16k: &[f32],
+    events: &Sender<Event>,
+    failed: &mut bool,
+) -> bool {
+    if !cfg.vad.ai_check {
+        return true;
+    }
+    let log = |msg: String| {
+        let _ = events.send(Event::Log(Level::Info, msg));
+    };
+    match engines::speech_seconds(samples_16k, &log) {
+        Ok(s) if s < engines::MIN_SPEECH_S => {
+            // To the log file only: noise is dropped all the time.
+            eprintln!(
+                "{} [VAD] 声が含まれないので捨てました ({:.1} 秒中 {s:.2} 秒)",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                samples_16k.len() as f32 / engines::WHISPER_SAMPLE_RATE as f32
+            );
+            false
+        }
+        Ok(_) => true,
+        Err(e) => {
+            if !std::mem::replace(failed, true) {
+                let _ = events.send(Event::Log(
+                    Level::Warn,
+                    format!("AI 発話判定を使えません(雑音も認識に回します): {e:#}"),
+                ));
+            }
+            true
+        }
+    }
+}
+
 pub fn spawn_whisper_init(cfg: Arc<Mutex<Config>>, events: Sender<Event>) {
     thread::spawn(move || {
         let snapshot = cfg.lock().unwrap().clone();
         let log = |msg: String| {
             let _ = events.send(Event::Log(Level::Info, msg));
         };
+        if snapshot.vad.ai_check
+            && let Err(e) = engines::load_speech_check(&log)
+        {
+            let _ = events.send(Event::Log(
+                Level::Warn,
+                format!("AI 発話判定を使えません: {e:#}"),
+            ));
+        }
         match engines::whisper(&snapshot, &log) {
             Ok(w) => {
                 log(format!("音声認識: {}", w.label()));

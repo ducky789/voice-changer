@@ -37,6 +37,9 @@ pub struct VadConfig {
     /// `noise_margin_db`.
     pub auto_threshold: bool,
     pub noise_margin_db: f64,
+    /// Check each utterance with Silero VAD (AI) before recognition and
+    /// drop it when it holds no voice.
+    pub ai_check: bool,
     pub silence_ms: u32,
     pub min_speech_ms: u32,
     pub max_utterance_s: f64,
@@ -49,6 +52,7 @@ impl Default for VadConfig {
             threshold_db: -40.0,
             auto_threshold: true,
             noise_margin_db: 10.0,
+            ai_check: true,
             silence_ms: 600,
             min_speech_ms: 250,
             max_utterance_s: 15.0,

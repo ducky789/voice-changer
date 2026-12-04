@@ -244,11 +244,16 @@ fn spawn_stt(
         let log = |level, msg: String| {
             let _ = events.send(Event::Log(level, msg));
         };
+        let mut check_failed = false;
         for samples in rx {
             if stop.load(Ordering::Relaxed) {
                 break;
             }
             let snapshot = cfg.lock().unwrap().clone();
+            if !crate::audio::voice_found(&snapshot, &samples, &events, &mut check_failed) {
+                meters.pending.fetch_sub(1, Ordering::Relaxed);
+                continue;
+            }
             let result = recognize(&snapshot, &samples, &|m| log(Level::Info, m));
             meters.pending.fetch_sub(1, Ordering::Relaxed);
             match result {

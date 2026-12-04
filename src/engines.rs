@@ -10,6 +10,7 @@ use serde::Deserialize;
 use serde_json::Value;
 use whisper_rs::{
     FullParams, SamplingStrategy, WhisperContext, WhisperContextParameters, WhisperState,
+    WhisperVadContext, WhisperVadContextParams,
 };
 
 use crate::config::{Config, VoiceParams};
@@ -220,6 +221,64 @@ impl Whisper {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Speech check (Silero VAD)
+// ---------------------------------------------------------------------------
+
+/// Silero VAD in whisper.cpp's format (885 KB).
+const SILERO_MODEL: &str = "ggml-silero-v6.2.0.bin";
+const SILERO_URL: &str =
+    "https://huggingface.co/ggml-org/whisper-vad/resolve/main/ggml-silero-v6.2.0.bin";
+/// Silero rates one window of 512 samples (32 ms at 16 kHz).
+const SILERO_WINDOW_S: f32 = 512.0 / WHISPER_SAMPLE_RATE as f32;
+/// Windows rated at least this likely to be speech count as speech.
+const SILERO_SPEECH_PROB: f32 = 0.5;
+/// Utterances with less speech than this are not sent to whisper.
+pub const MIN_SPEECH_S: f32 = 0.2;
+
+static SILERO: Mutex<Option<WhisperVadContext>> = Mutex::new(None);
+
+/// Loads Silero VAD (downloading it on first use) unless it is loaded.
+pub fn load_speech_check(progress: &dyn Fn(String)) -> Result<()> {
+    let mut slot = SILERO.lock().unwrap();
+    if slot.is_some() {
+        return Ok(());
+    }
+    let path = crate::config::models_dir().join(SILERO_MODEL);
+    if !path.exists() {
+        download(SILERO_URL, &path, progress)
+            .with_context(|| format!("failed to download {SILERO_URL}"))?;
+    }
+    let mut params = WhisperVadContextParams::new();
+    params.set_n_threads(2);
+    params.set_use_gpu(false);
+    let path_str = path
+        .to_str()
+        .ok_or_else(|| anyhow!("non UTF-8 model path"))?;
+    *slot = Some(
+        WhisperVadContext::new(path_str, params)
+            .map_err(|e| anyhow!("failed to load {}: {e}", path.display()))?,
+    );
+    Ok(())
+}
+
+/// Seconds of human speech that Silero VAD finds in 16 kHz `samples`.
+/// Unlike the energy VAD it tells voices from noise (clicks, fans,
+/// typing), which whisper would otherwise turn into made-up text.
+pub fn speech_seconds(samples_16k: &[f32], progress: &dyn Fn(String)) -> Result<f32> {
+    load_speech_check(progress)?;
+    let mut slot = SILERO.lock().unwrap();
+    let vad = slot.as_mut().expect("loaded above");
+    vad.detect_speech(samples_16k)
+        .map_err(|e| anyhow!("Silero VAD failed: {e}"))?;
+    let windows = vad
+        .probabilities()
+        .iter()
+        .filter(|&&p| p >= SILERO_SPEECH_PROB)
+        .count();
+    Ok(windows as f32 * SILERO_WINDOW_S)
+}
+
 /// Segments with a higher no-speech probability are dropped.
 const NO_SPEECH_PROB: f32 = 0.6;
 
@@ -266,6 +325,15 @@ fn transcribe_with(
     // makes up text from noise ("ご視聴ありがとうございました").
     let text: String = state
         .as_iter()
+        .inspect(|seg| {
+            if std::env::var_os("VVCHANGER_DEBUG_WHISPER").is_some() {
+                eprintln!(
+                    "whisper segment: no_speech={:.2} {:?}",
+                    seg.no_speech_probability(),
+                    seg.to_string()
+                );
+            }
+        })
         .filter(|seg| seg.no_speech_probability() < NO_SPEECH_PROB)
         .map(|seg| seg.to_string())
         .collect::<Vec<_>>()

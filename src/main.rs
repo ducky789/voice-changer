@@ -230,6 +230,13 @@ fn say_en(config: &Config, text: &str, wav: Option<&std::path::Path>) -> Result<
 fn transcribe(config: &Config, path: &std::path::Path) -> Result<()> {
     let (samples, rate) = dsp::decode_wav_mono(&std::fs::read(path)?)?;
     let samples = dsp::resample(&samples, rate, engines::WHISPER_SAMPLE_RATE);
+    if config.vad.ai_check {
+        let speech = engines::speech_seconds(&samples, &|msg| eprintln!("{msg}"))?;
+        eprintln!("Silero VAD: {speech:.2}s of speech");
+        if speech < engines::MIN_SPEECH_S {
+            eprintln!("no voice: vvc would not send this to whisper");
+        }
+    }
     let started = std::time::Instant::now();
     let whisper = engines::whisper(config, &|msg| eprintln!("{msg}"))?;
     eprintln!("{}: ready in {:.2?}", whisper.label(), started.elapsed());

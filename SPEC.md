@@ -154,8 +154,10 @@ VOICEVOX は日本語しか読めないので、翻訳した英語は **Kokoro-8
 ### 3.2 音声認識
 
 - 区間の音声を 16kHz にリサンプリングする(4 次ローパス + 線形補間)。
+- **AI 発話判定**(`vad.ai_check`、既定でオン): whisper に渡す前に、whisper.cpp 内蔵の **Silero VAD**(`ggml-silero-v6.2.0.bin`、885KB、初回に `ggml-org/whisper-vad` からダウンロード)で人の声がどれだけ含まれるかを調べ、0.2 秒未満なら捨てる(ログファイルにだけ記録)。音量だけの VAD は雑音・打鍵音・クリック音も区間にしてしまい、whisper はそれを「ご視聴ありがとうございました」(small など)や「ごめん」(kotoba-whisper)のような文章にしてしまう。実測では、声の録音は 3.6〜4.0 秒が声と判定され、雑音・音割れ・ハム音はすべて 0 秒だった。kotoba-whisper は雑音でも「発話でない確率」が 0 になるので、whisper 自身の判定では見分けられない。Silero を読み込めないときは警告を 1 回出して、判定なしで続ける。字幕側にも同じ判定をかける。
+- whisper がセグメントごとに出す「発話でない確率」が 0.6 以上のセグメントは捨てる(large-v3-turbo などで効く)。
 - whisper の結果から `(音楽)` や `[BLANK_AUDIO]` などの括弧書き(非音声の注記)を取り除き、セグメントをつなげる。
-- 空文字列や、無音で whisper がよく出す決まり文句(`ignore_phrases`)だけの結果は捨てる。
+- 空文字列、無音で whisper がよく出す決まり文句(`ignore_phrases`、句読点・記号・空白は無視して比較)だけの結果、通話では言わない定番の幻聴(「ご視聴ありがとう」「チャンネル登録」「高評価」「次回もお楽しみに」「字幕作成」など)を含む結果は捨てる。
 
 ### 3.3 音声合成
 
@@ -295,6 +297,7 @@ Kokoro: 3.65 秒の英語を CPU で約 1.2 秒(初回の読み込みは約 0.9 
 | VAD しきい値 | `vad.threshold_db` | -70〜-10 dB | 1 | -40 dB(自動調整中は下限) |
 | 自動しきい値 | `vad.auto_threshold` | オン / オフ | — | オン |
 | 雑音との差 | `vad.noise_margin_db` | 3〜30 dB | 1 | 10 dB |
+| AI発話判定 | `vad.ai_check` | オン / オフ | — | オン |
 | 無音判定 | `vad.silence_ms` | 200〜2000 ms | 50 | 600 ms |
 | 最短発話 | `vad.min_speech_ms` | 100〜1000 ms | 50 | 250 ms |
 | 最長発話 | `vad.max_utterance_s` | 3〜30 s | 1 | 15 s |
@@ -331,6 +334,7 @@ volume_scale = 1.0
 threshold_db = -40.0                # 自動調整中は下限
 auto_threshold = true               # しきい値を雑音に合わせて上げる
 noise_margin_db = 10.0              # 雑音からどれだけ上をしきい値にするか
+ai_check = true                     # Silero VAD で声が無い区間を捨てる
 silence_ms = 600
 min_speech_ms = 250
 max_utterance_s = 15.0

@@ -172,6 +172,16 @@ pub const PARAMS: &[ParamSpec] = &[
         fmt: |v| format!("{v:.0} dB"),
     },
     ParamSpec {
+        label: "AI発話判定",
+        min: 0.0,
+        max: 1.0,
+        step: 1.0,
+        default: 1.0,
+        get: |c| if c.vad.ai_check { 1.0 } else { 0.0 },
+        set: |c, v| c.vad.ai_check = v >= 0.5,
+        fmt: on_off,
+    },
+    ParamSpec {
         label: "無音判定",
         min: 200.0,
         max: 2000.0,
