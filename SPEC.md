@@ -316,6 +316,7 @@ output_device = "alsa:pipewire"
 # open_jtalk_dict = "/path/to/open_jtalk_dic_utf_8-1.11"   # 省略時は $VVCHANGER_OPEN_JTALK_DICT
 voicevox_cpu_threads = 0            # 0 = ライブラリの既定
 whisper_model = "small"             # モデル名、または .bin ファイルのパス(既定: CPU 版は small、GPU 版は kotoba-whisper-v2.0-q5_0)
+                                    # 既定のままなら保存時に書き出さない(ビルドの既定に従う)
 whisper_threads = 0                 # 0 = 自動
 whisper_use_gpu = true              # GPU 版のとき GPU を使う
 whisper_gpu_device = 0              # GPU が複数あるときの番号
