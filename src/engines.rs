@@ -368,7 +368,7 @@ fn transcribe_with(
         .map_err(|e| anyhow!("whisper inference failed: {e}"))?;
     // Segments whisper itself rates as probably not speech are where it
     // makes up text from noise ("ご視聴ありがとうございました").
-    let text: String = state
+    let text: Vec<String> = state
         .as_iter()
         .inspect(|seg| {
             if std::env::var_os("VVCHANGER_DEBUG_WHISPER").is_some() {
