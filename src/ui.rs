@@ -612,7 +612,7 @@ fn draw_help(f: &mut Frame) {
         Line::from("↑↓ / j k     メニュー・リストの移動"),
         Line::from("Enter / →    メニューのページを開く"),
         Line::from("Esc / Tab    メニューに戻る"),
-        Line::from("1〜5         ページへ直接移動 (1 = 波形)"),
+        Line::from("1〜5         ページへ直接移動 (1 = 音の分布)"),
         Line::from("Enter        デバイス・ボイスを選ぶ"),
         Line::from("←→ / h l     設定値を変える (Shift で 10 倍)"),
         Line::from("Del / d      設定値を既定に戻す"),

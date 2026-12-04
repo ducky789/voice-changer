@@ -291,7 +291,7 @@ const CLIP_WARN_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
 pub const SPECTRUM_BANDS: usize = 40;
 pub const SPECTRUM_LO: f32 = 80.0;
 pub const SPECTRUM_HI: f32 = 8000.0;
-const SPECTRUM_FLOOR_DB: f32 = -90.0;
+const SPECTRUM_FLOOR_DB: f32 = -80.0;
 const SPECTRUM_TOP_DB: f32 = -10.0;
 
 /// Spectrum bars and their peak caps (0..1), updated every UI frame.
