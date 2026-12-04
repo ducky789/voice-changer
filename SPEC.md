@@ -219,9 +219,10 @@ VOICEVOX は日本語しか読めないので、翻訳した英語は **Kokoro-8
 
 ### 3.3.2 Irodori-TTS
 
-設定 `tts_engine = "irodori"`(TUI の「合成エンジン」で「Irodori-TTS」)で、Irodori-TTS(2.4.1)で読み上げる。発話全体を一度に合成し、出力デバイスのレートにリサンプリングして `voice.volume_scale` をかける。話速・音高・抑揚の設定は効かない。翻訳して話すときは Kokoro のまま。
+設定 `tts_engine = "irodori"`(TUI の「合成エンジン」で「Irodori-TTS」)で、Irodori-TTS(2.4.1)で読み上げる。発話全体を一度に合成し、出力デバイスのレートにリサンプリングして `voice.volume_scale` をかける。`voice` の話速・音高・抑揚の設定は効かない。翻訳して話すときは Kokoro のまま。
 
 - 起動時と、エンジンやモデルを切り替えたときに、裏でモデルを読み込む(初回はダウンロード)。
+- `irodori.mora_rate`(TUI の「Irodori話速」)は 1 秒あたりのモーラ数。モデルの長さ予測は文ごとに 9〜16 モーラ/秒とばらつくので、Open JTalk で数えたモーラ数と読点の数から各文の長さ(モーラ ÷ 話速 + 読点 × 0.25 秒 + 前後の無音 0.6 秒)を決め、CrispASR の `CRISPASR_IRODORI_T_LATENT` で指定する。0 でモデルの予測に任せる。既定の 9.0 はモデルの予測の平均に近い。
 - `irodori.steps`(TUI の「Irodoriステップ」)は flow matching の段数。モデルの既定は 40 だが、遅さはほとんどコーデックと文の長さで決まり、16 でも聞き取りやすさは変わらなかった。
 - `vvc --say TEXT --tts-engine irodori [--wav out.wav]` で試せる。`VVCHANGER_DEBUG_IRODORI=1` で CrispASR のログを出す。
 
@@ -376,6 +377,7 @@ Kokoro: 3.65 秒の英語を CPU で約 1.2 秒(初回の読み込みは約 0.9 
 | 最長発話 | `vad.max_utterance_s` | 3〜30 s | 1 | 15 s |
 | 合成エンジン | `tts_engine` | VOICEVOX / 内蔵(フォルマント) / Irodori-TTS | — | VOICEVOX |
 | Irodoriモデル | `irodori.model` | 600M VoiceDesign / 500M | — | 600M VoiceDesign |
+| Irodori話速 | `irodori.mora_rate` | 0(モデル任せ)〜15 モーラ/秒 | 0.5 | 9.0 |
 | Irodoriステップ | `irodori.steps` | 2〜40 | 2 | 16 |
 | 翻訳して話す | `translate.enabled` | オン / オフ | — | オフ |
 | 英語ボイス | `foreign_tts.speaker` | Kokoro の 11 声 | 1 | Bella (US, female) |

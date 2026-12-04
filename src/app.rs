@@ -270,6 +270,22 @@ pub const PARAMS: &[ParamSpec] = &[
         fmt: |v| crate::irodori::MODELS[v as usize].label.into(),
     },
     ParamSpec {
+        label: "Irodori話速",
+        min: 0.0,
+        max: 15.0,
+        step: 0.5,
+        default: 9.0,
+        get: |c| c.irodori.mora_rate as f64,
+        set: |c, v| c.irodori.mora_rate = v as f32,
+        fmt: |v| {
+            if v <= 0.0 {
+                "モデル任せ".into()
+            } else {
+                format!("{v:.1} モーラ/秒")
+            }
+        },
+    },
+    ParamSpec {
         label: "Irodoriステップ",
         min: 2.0,
         max: 40.0,

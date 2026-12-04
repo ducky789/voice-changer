@@ -147,6 +147,10 @@ pub struct IrodoriConfig {
     /// A WAV file (5-15 s) whose voice is imitated. Use only a voice you
     /// have the right to use.
     pub reference: Option<PathBuf>,
+    /// Speaking rate in moras per second (counted by Open JTalk), the same
+    /// for every sentence; 0 = the length the model predicts, which varies
+    /// from one sentence to the next.
+    pub mora_rate: f32,
     /// Flow-matching steps: fewer is faster and rougher (the model's
     /// default is 40).
     pub steps: u32,
@@ -173,6 +177,7 @@ impl Default for IrodoriConfig {
             codec: None,
             instruct: "若い女性の声。明るく、はっきりと自然に話している。".into(),
             reference: None,
+            mora_rate: 9.0,
             steps: 16,
             seed: 1,
             use_gpu: true,

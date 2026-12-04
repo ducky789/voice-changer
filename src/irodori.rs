@@ -277,13 +277,23 @@ impl Irodori {
     }
 
     /// Synthesizes `text` and returns mono samples and their sample rate.
-    pub fn synthesize(&self, text: &str) -> Result<(Vec<f32>, u32)> {
+    /// `frames`: the output length in codec frames (40 ms each); None lets
+    /// the model's duration predictor choose.
+    pub fn synthesize(&self, text: &str, frames: Option<u32>) -> Result<(Vec<f32>, u32)> {
         let text = CString::new(text)?;
         let _guard = self.lock.lock().unwrap();
         let mut n: c_int = 0;
-        // SAFETY: the session is valid; the PCM is copied and freed.
+        // SAFETY: the session is valid; the PCM is copied and freed. The
+        // variable is read by CrispASR during this call only (the lock
+        // keeps calls apart).
         unsafe {
+            if let Some(f) = frames {
+                std::env::set_var(T_LATENT_VAR, f.to_string());
+            }
             let pcm = (self.api.synthesize)(self.session, text.as_ptr(), &mut n);
+            if frames.is_some() {
+                std::env::remove_var(T_LATENT_VAR);
+            }
             if pcm.is_null() {
                 let err = (self.api.last_synth_error)(self.session);
                 let msg = if err.is_null() {
@@ -302,6 +312,44 @@ impl Irodori {
     pub fn label(&self) -> String {
         format!("Irodori-TTS ({})", self.model_name)
     }
+}
+
+/// Read by CrispASR on each synthesis: the output length in codec frames,
+/// instead of the duration predictor's.
+const T_LATENT_VAR: &str = "CRISPASR_IRODORI_T_LATENT";
+/// One codec frame: 1920 samples at 48 kHz.
+const FRAME_SECONDS: f32 = 0.04;
+/// Length of a pause between accent phrases (a comma).
+const PAUSE_SECONDS: f32 = 0.25;
+/// Silence the model puts around a sentence (its own predictions carry
+/// about 0.8 s).
+const EDGE_SECONDS: f32 = 0.6;
+
+/// Output length for `text` at `cfg.irodori.mora_rate`, from the moras and
+/// pauses Open JTalk finds; None when the rate is off or the text cannot
+/// be analyzed (the model then predicts the length).
+fn fixed_frames(cfg: &Config, text: &str) -> Option<u32> {
+    let rate = cfg.irodori.mora_rate;
+    if rate <= 0.0 {
+        return None;
+    }
+    let (moras, pauses) = count_moras(&crate::engines::analyze(cfg, text).ok()?);
+    if moras == 0 {
+        return None;
+    }
+    let seconds = moras as f32 / rate + pauses as f32 * PAUSE_SECONDS + EDGE_SECONDS;
+    Some((seconds / FRAME_SECONDS).round() as u32)
+}
+
+/// Moras and pauses in Open JTalk's accent phrases.
+fn count_moras(phrases: &serde_json::Value) -> (usize, usize) {
+    let phrases = phrases.as_array().map_or(&[][..], |a| a.as_slice());
+    let moras = phrases
+        .iter()
+        .map(|p| p["moras"].as_array().map_or(0, |m| m.len()))
+        .sum();
+    let pauses = phrases.iter().filter(|p| !p["pause_mora"].is_null()).count();
+    (moras, pauses)
 }
 
 /// The loaded model and the settings it was opened with: changing a
@@ -325,8 +373,13 @@ fn api(cfg: &Config) -> Result<&'static Api> {
 /// downloading the model) on first use.
 pub fn irodori(cfg: &Config, progress: &dyn Fn(String)) -> Result<std::sync::Arc<Irodori>> {
     let mut slot = IRODORI.lock().unwrap();
+    // The speaking rate is applied per sentence, not at load time.
+    let wanted = IrodoriConfig {
+        mora_rate: 0.0,
+        ..cfg.irodori.clone()
+    };
     if let Some((c, i)) = slot.as_ref()
-        && *c == cfg.irodori
+        && *c == wanted
     {
         return Ok(i.clone());
     }
@@ -334,7 +387,7 @@ pub fn irodori(cfg: &Config, progress: &dyn Fn(String)) -> Result<std::sync::Arc
     // Free the old model (GPU memory) before loading the new one.
     *slot = None;
     let i = std::sync::Arc::new(Irodori::open(api, &cfg.irodori, progress)?);
-    *slot = Some((cfg.irodori.clone(), i.clone()));
+    *slot = Some((wanted, i.clone()));
     Ok(i)
 }
 
@@ -342,7 +395,7 @@ pub fn irodori(cfg: &Config, progress: &dyn Fn(String)) -> Result<std::sync::Arc
 /// `sample_rate`.
 pub fn synthesize(cfg: &Config, text: &str, sample_rate: u32) -> Result<Vec<f32>> {
     let i = irodori(cfg, &|_| {})?;
-    let (samples, rate) = i.synthesize(text)?;
+    let (samples, rate) = i.synthesize(text, fixed_frames(cfg, text))?;
     let gain = cfg.voice.volume_scale as f32;
     let mut out = crate::dsp::resample(&samples, rate, sample_rate);
     if gain != 1.0 {
@@ -450,6 +503,16 @@ mod tests {
         cfg.model = "600m-v3-voicedesign".into();
         assert!(check_reference(&cfg).is_ok());
         std::fs::remove_file(wav).ok();
+    }
+
+    #[test]
+    fn moras_and_pauses_counted() {
+        let phrases = serde_json::json!([
+            {"moras": [{}, {}], "pause_mora": {}},
+            {"moras": [{}, {}, {}], "pause_mora": null},
+        ]);
+        assert_eq!(count_moras(&phrases), (5, 1));
+        assert_eq!(count_moras(&serde_json::json!(null)), (0, 0));
     }
 
     #[test]

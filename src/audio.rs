@@ -807,7 +807,7 @@ pub fn spawn_irodori_init(cfg: Arc<Mutex<Config>>, events: Sender<Event>) {
         };
         let result = crate::irodori::irodori(&snapshot, &log).and_then(|i| {
             let started = std::time::Instant::now();
-            i.synthesize("あ")?;
+            i.synthesize("あ", None)?;
             log(format!("音声合成: {} (準備 {:.1?})", i.label(), started.elapsed()));
             Ok(())
         });
