@@ -21,8 +21,8 @@ use crate::dsp;
 
 /// The voices, with labels.
 pub const VOICES: &[(&str, &str)] = &[
-    ("f1", "女性1"),
     ("y1", "ゆっくり風"),
+    ("f1", "女性1"),
     ("f2", "女性2(高め)"),
     ("m1", "男性1"),
     ("m2", "男性2(低め)"),
