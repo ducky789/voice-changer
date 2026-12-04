@@ -381,9 +381,25 @@ fn transcribe_with(
         })
         .filter(|seg| seg.no_speech_probability() < NO_SPEECH_PROB)
         .map(|seg| seg.to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-    Ok(clean_transcript(&text))
+        .collect::<Vec<_>>();
+    Ok(clean_transcript(&drop_repeated_segments(text).join("\n")))
+}
+
+/// Drops a segment that repeats the one before it (punctuation and
+/// spaces aside). whisper sometimes decodes the end of an utterance twice
+/// ("よろしくお願いします よろしくお願いします"); a real repeat of a whole
+/// sentence in one breath is rare. Short ones ("はい はい") are kept.
+fn drop_repeated_segments(segments: Vec<String>) -> Vec<String> {
+    let key = |s: &str| -> String { s.chars().filter(|c| c.is_alphanumeric()).collect() };
+    let mut out: Vec<String> = Vec::new();
+    for seg in segments {
+        let k = key(&seg);
+        if k.chars().count() >= 4 && out.last().is_some_and(|prev| key(prev) == k) {
+            continue;
+        }
+        out.push(seg);
+    }
+    out
 }
 
 /// Downloads `url` to `dest` through a `.part` file, reporting progress.
@@ -461,6 +477,27 @@ fn clean_transcript(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_segments_are_dropped() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(
+            drop_repeated_segments(v(&[
+                "今日は",
+                "よろしくお願いします",
+                "よろしくお願いします。"
+            ])),
+            v(&["今日は", "よろしくお願いします"])
+        );
+        assert_eq!(
+            drop_repeated_segments(v(&["はい", "はい"])),
+            v(&["はい", "はい"])
+        );
+        assert_eq!(
+            drop_repeated_segments(v(&["お願いします", "了解", "お願いします"])),
+            v(&["お願いします", "了解", "お願いします"])
+        );
+    }
 
     #[test]
     fn short_window_covers_the_audio() {
