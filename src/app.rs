@@ -498,12 +498,17 @@ impl App {
                     }
                     self.log(Level::Info, "翻訳", text);
                 }
-                Event::Spoken { id, text, voice } => {
+                Event::Spoken {
+                    id,
+                    text,
+                    voice,
+                    timing,
+                } => {
                     if let Some(t) = self.transcript_mut(id) {
                         t.spoken = true;
                     }
                     let voice = voice.unwrap_or_else(|| self.style_label());
-                    self.log(Level::Info, "再生", format!("{text}  ({voice})"));
+                    self.log(Level::Info, "再生", format!("{text}  ({voice}、{timing})"));
                 }
                 Event::VoicevoxReady(ok) => self.voicevox_ok = Some(ok),
                 Event::WhisperReady(ok) => self.whisper_ok = Some(ok),

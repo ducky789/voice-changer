@@ -49,6 +49,8 @@ pub enum Event {
         id: u64,
         text: String,
         voice: Option<String>,
+        /// Delay by stage (see `timing_text`).
+        timing: String,
     },
     VoicevoxReady(bool),
     WhisperReady(bool),
@@ -232,6 +234,26 @@ struct TtsJob {
     id: u64,
     text: String,
     generation: u64,
+    /// For recognized speech: when the VAD handed the utterance over (the
+    /// end of speech plus `silence_ms`) and how long recognition took.
+    heard: Option<(Instant, Duration)>,
+}
+
+/// "無音待ち 0.60 + 認識 1.10 + 合成 0.80 = 2.50 秒": the delay from the
+/// end of speech to the start of playback, by stage.
+fn timing_text(silence_ms: u32, heard: Option<(Instant, Duration)>, synth: Duration) -> String {
+    match heard {
+        Some((at, recognize)) => {
+            let wait = silence_ms as f32 / 1000.0;
+            let total = wait + at.elapsed().as_secs_f32();
+            format!(
+                "無音待ち {wait:.2} + 認識 {:.2} + 合成 {:.2} = {total:.2} 秒",
+                recognize.as_secs_f32(),
+                synth.as_secs_f32()
+            )
+        }
+        None => format!("合成 {:.2} 秒", synth.as_secs_f32()),
+    }
 }
 
 /// A new id for an utterance (recognized or typed).
@@ -336,6 +358,7 @@ impl Session {
             id,
             text,
             generation,
+            heard: None,
         });
         id
     }
@@ -539,6 +562,7 @@ fn spawn_stt(
         let mut whisper = None;
         let mut check_failed = false;
         for samples in rx {
+            let heard_at = Instant::now();
             let snapshot = cfg.lock().unwrap().clone();
             if !voice_found(&snapshot, &samples, &events, &mut check_failed) {
                 meters.pending.fetch_sub(1, Ordering::Relaxed);
@@ -569,6 +593,7 @@ fn spawn_stt(
                 }
             };
             meters.pending.fetch_sub(1, Ordering::Relaxed);
+            let recognize = heard_at.elapsed();
             let text = match result {
                 Ok(t) => t,
                 Err(e) => {
@@ -591,6 +616,7 @@ fn spawn_stt(
                         id,
                         text,
                         generation,
+                        heard: Some((heard_at, recognize)),
                     })
                     .is_err()
                 {
@@ -623,7 +649,9 @@ fn spawn_tts(
             }
             let snapshot = cfg.lock().unwrap().clone();
             meters.pending.fetch_add(1, Ordering::Relaxed);
+            let synth_start = Instant::now();
             let result = synthesize_job(&snapshot, job.id, &job.text, rate, &events);
+            let synth = synth_start.elapsed();
             meters.pending.fetch_sub(1, Ordering::Relaxed);
             let Speech {
                 text,
@@ -644,6 +672,7 @@ fn spawn_tts(
                 id: job.id,
                 text,
                 voice,
+                timing: timing_text(snapshot.vad.silence_ms, job.heard, synth),
             });
             let mut rest = &samples[..];
             while !rest.is_empty() {
