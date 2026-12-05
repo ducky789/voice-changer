@@ -16,7 +16,7 @@ use ringbuf::HeapRb;
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
 
 use crate::config::Config;
-use crate::dsp::{self, Vad};
+use crate::dsp::{self, PushToTalk, Vad};
 use crate::{engines, foreign_tts, translate};
 
 /// How long the mic stays deaf after playback ends in half-duplex mode.
@@ -239,7 +239,8 @@ struct TtsJob {
 }
 
 /// "無音待ち 0.60 + 認識 1.10 + 合成 0.80 = 2.50 秒": the delay from the
-/// end of speech to the start of playback, by stage.
+/// end of speech to the start of playback, by stage. `silence_ms` is the
+/// wait between the end of speech and the hand-over to recognition.
 fn timing_text(silence_ms: u32, heard: Option<(Instant, Duration)>, synth: Duration) -> String {
     match heard {
         Some((at, recognize)) => {
@@ -266,6 +267,7 @@ impl Session {
         cfg: Arc<Mutex<Config>>,
         meters: Arc<Meters>,
         muted: Arc<AtomicBool>,
+        talk: Arc<AtomicBool>,
         events: Sender<Event>,
     ) -> Result<Self> {
         let (in_name, out_name) = {
@@ -312,6 +314,7 @@ impl Session {
             cfg.clone(),
             meters.clone(),
             stop.clone(),
+            Some(talk),
             stt_tx,
         );
         spawn_stt(
@@ -496,16 +499,20 @@ where
 /// Samples at or above this are taken as clipped.
 const CLIP_LEVEL: f32 = 0.99;
 
+/// Cuts the input into utterances: by level, or while `talk` (the talk
+/// key) is held when `vad.push_to_talk` is on and there is a key.
 pub(crate) fn spawn_vad(
     mut cons: ringbuf::HeapCons<f32>,
     rate: u32,
     cfg: Arc<Mutex<Config>>,
     meters: Arc<Meters>,
     stop: Arc<AtomicBool>,
+    talk: Option<Arc<AtomicBool>>,
     stt_tx: Sender<Vec<f32>>,
 ) {
     thread::spawn(move || {
         let mut vad = Vad::new(rate);
+        let mut ptt = PushToTalk::new(rate);
         let mut frame = vec![0.0f32; vad.frame_len()];
         while !stop.load(Ordering::Relaxed) {
             if cons.occupied_len() < frame.len() {
@@ -519,11 +526,21 @@ pub(crate) fn spawn_vad(
             if frame.iter().any(|s| s.abs() >= CLIP_LEVEL) {
                 meters.clipped_frames.fetch_add(1, Ordering::Relaxed);
             }
-            let utterance = vad.push_frame(&frame, &vad_cfg);
+            let held = talk
+                .as_ref()
+                .filter(|_| vad_cfg.push_to_talk)
+                .map(|t| t.load(Ordering::Relaxed));
+            let utterance = match held {
+                Some(held) => {
+                    let max_len = (vad_cfg.max_utterance_s * rate as f64) as usize;
+                    ptt.push_frame(&frame, held, max_len)
+                }
+                None => vad.push_frame(&frame, &vad_cfg),
+            };
             Meters::store_max(&meters.vad_rms, 10f32.powf(dsp::rms_db(&frame) / 20.0));
-            meters
-                .vad_threshold
-                .store((vad.threshold_db() as f32).to_bits(), Ordering::Relaxed);
+            // No threshold line on the meter while the key decides.
+            let threshold = if held.is_some() { 0 } else { (vad.threshold_db() as f32).to_bits() };
+            meters.vad_threshold.store(threshold, Ordering::Relaxed);
             if let Some(utterance) = utterance {
                 meters.pending.fetch_add(1, Ordering::Relaxed);
                 let resampled = dsp::resample(&utterance, rate, engines::WHISPER_SAMPLE_RATE);
@@ -531,7 +548,8 @@ pub(crate) fn spawn_vad(
                     break;
                 }
             }
-            meters.vad_active.store(vad.in_speech(), Ordering::Relaxed);
+            let active = if held.is_some() { ptt.in_speech() } else { vad.in_speech() };
+            meters.vad_active.store(active, Ordering::Relaxed);
         }
         meters.vad_active.store(false, Ordering::Relaxed);
         meters.vad_threshold.store(0, Ordering::Relaxed);
@@ -657,7 +675,11 @@ fn spawn_tts(
                         text: text.to_string(),
                         voice,
                         timing: timing_text(
-                            snapshot.vad.silence_ms,
+                            if snapshot.vad.push_to_talk {
+                                dsp::TALK_TAIL_MS
+                            } else {
+                                snapshot.vad.silence_ms
+                            },
                             job.heard,
                             synth_start.elapsed(),
                         ),

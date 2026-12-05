@@ -86,6 +86,8 @@ impl Listener {
             cfg.clone(),
             meters.clone(),
             stop.clone(),
+            // The earphone side has no talk key.
+            None,
             stt_tx,
         );
         spawn_stt(stt_rx, cfg, meters.clone(), stop.clone(), events);

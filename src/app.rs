@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
-use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
 use crate::audio::{self, DeviceEntry, Event, Level, Meters, Session};
 use crate::config::{Config, IrodoriVoice};
@@ -154,6 +154,22 @@ pub const PARAMS: &[ParamSpec] = &[
         get: |c| c.voice.volume_scale,
         set: |c, v| c.voice.volume_scale = v,
         fmt: fmt2,
+    },
+    ParamSpec {
+        label: "話し方",
+        min: 0.0,
+        max: 1.0,
+        step: 1.0,
+        default: 1.0,
+        get: |c| if c.vad.push_to_talk { 1.0 } else { 0.0 },
+        set: |c, v| c.vad.push_to_talk = v >= 0.5,
+        fmt: |v| {
+            if v >= 0.5 {
+                "Spaceを押して話す".into()
+            } else {
+                "自動判定".into()
+            }
+        },
     },
     ParamSpec {
         label: "VADしきい値",
@@ -496,6 +512,11 @@ pub struct App {
     pub transcript: VecDeque<TranscriptLine>,
     pub meters: Arc<Meters>,
     pub muted: Arc<AtomicBool>,
+    /// The talk key (Space) is held: push-to-talk records.
+    pub talk: Arc<AtomicBool>,
+    /// The terminal reports key releases. Without them Space toggles
+    /// talking instead of being held.
+    key_releases: bool,
     pub logs: VecDeque<LogLine>,
     pub editing: bool,
     pub input_text: String,
@@ -540,6 +561,8 @@ impl App {
             subtitles: VecDeque::new(),
             meters: Arc::new(Meters::default()),
             muted: Arc::new(AtomicBool::new(false)),
+            talk: Arc::new(AtomicBool::new(false)),
+            key_releases: false,
             logs: VecDeque::new(),
             editing: false,
             input_text: String::new(),
@@ -720,10 +743,12 @@ impl App {
         }
         self.meters.recent.lock().unwrap().samples.clear();
         self.meters.recent_out.lock().unwrap().samples.clear();
+        self.talk.store(false, Ordering::SeqCst);
         match Session::start(
             self.cfg.clone(),
             self.meters.clone(),
             self.muted.clone(),
+            self.talk.clone(),
             self.events_tx.clone(),
         ) {
             Ok(s) => {
@@ -985,6 +1010,62 @@ impl App {
         }
     }
 
+    pub fn set_key_releases(&mut self, on: bool) {
+        self.key_releases = on;
+        if !on && self.config().vad.push_to_talk {
+            self.log(
+                Level::Warn,
+                "入力",
+                "このターミナルはキーを離したことを伝えないので、Space を押すたびに話し始め / 話し終わりを切り替えます",
+            );
+        }
+    }
+
+    /// A key event of any kind: Space (press and release) is the talk key,
+    /// other keys act on their press.
+    pub fn on_key_event(&mut self, key: KeyEvent) {
+        let typing = self.editing || self.editing_param.is_some() || self.show_help;
+        if key.code == KeyCode::Char(' ') && !typing {
+            self.talk_key(key.kind);
+        } else if key.kind == KeyEventKind::Press {
+            self.on_key(key);
+        }
+    }
+
+    /// Stops talking (the window lost focus: the release may never come).
+    pub fn release_talk(&mut self) {
+        if self.key_releases {
+            self.talk.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn talk_key(&mut self, kind: KeyEventKind) {
+        if !self.config().vad.push_to_talk {
+            if kind == KeyEventKind::Press {
+                self.log(
+                    Level::Info,
+                    "入力",
+                    "話し方が「自動判定」なので Space は使いません(変換の開始 / 停止は p)",
+                );
+            }
+            return;
+        }
+        if !self.running() {
+            if kind == KeyEventKind::Press {
+                self.log(Level::Warn, "入力", "p で変換を開始してから Space を押して話してください");
+            }
+            return;
+        }
+        match (kind, self.key_releases) {
+            (KeyEventKind::Press, true) => self.talk.store(true, Ordering::SeqCst),
+            (KeyEventKind::Release, true) => self.talk.store(false, Ordering::SeqCst),
+            (KeyEventKind::Press, false) => {
+                self.talk.fetch_xor(true, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+    }
+
     pub fn on_key(&mut self, key: KeyEvent) {
         if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
             self.quit = true;
@@ -1030,7 +1111,7 @@ impl App {
                 self.focus = Focus::ORDER[c as usize - '1' as usize];
                 self.in_menu = !self.focus.interactive();
             }
-            KeyCode::Char(' ') => {
+            KeyCode::Char('p') => {
                 if self.running() {
                     self.stop()
                 } else {

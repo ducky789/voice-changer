@@ -148,6 +148,83 @@ impl Vad {
     }
 }
 
+/// Audio kept after the talk key is released: speech often ends a moment
+/// after the key goes up.
+pub const TALK_TAIL_MS: u32 = 80;
+/// A shorter press is taken for a slip and dropped.
+const TALK_MIN_MS: u32 = 150;
+
+/// Push-to-talk segmenter: an utterance is what comes in while the talk key
+/// is held, with the moment before the press and `TALK_TAIL_MS` after the
+/// release. Feed it the same frames as [`Vad`].
+pub struct PushToTalk {
+    sample_rate: u32,
+    preroll: VecDeque<f32>,
+    preroll_cap: usize,
+    buf: Vec<f32>,
+    active: bool,
+    /// Samples still to take after the release.
+    tail_left: usize,
+    /// Samples taken while the key was held.
+    held_len: usize,
+}
+
+impl PushToTalk {
+    pub fn new(sample_rate: u32) -> Self {
+        // Less than the VAD's: the press marks the start.
+        let preroll_cap = (sample_rate * 150 / 1000) as usize;
+        Self {
+            sample_rate,
+            preroll: VecDeque::with_capacity(preroll_cap + 1024),
+            preroll_cap,
+            buf: Vec::new(),
+            active: false,
+            tail_left: 0,
+            held_len: 0,
+        }
+    }
+
+    /// Whether an utterance is being taken (the key is held or its tail
+    /// is still coming in).
+    pub fn in_speech(&self) -> bool {
+        self.active
+    }
+
+    /// Returns an utterance once the key is released (and its tail taken),
+    /// or every `max_len` samples while it stays held.
+    pub fn push_frame(&mut self, frame: &[f32], held: bool, max_len: usize) -> Option<Vec<f32>> {
+        let ms = |n: u32| (self.sample_rate * n / 1000) as usize;
+        if !self.active && !held {
+            self.preroll.extend(frame.iter().copied());
+            let excess = self.preroll.len().saturating_sub(self.preroll_cap);
+            self.preroll.drain(..excess);
+            return None;
+        }
+        if !self.active {
+            self.active = true;
+            self.held_len = 0;
+            self.buf.clear();
+            self.buf.extend(self.preroll.drain(..));
+        }
+        self.buf.extend_from_slice(frame);
+        if held {
+            self.held_len += frame.len();
+            self.tail_left = ms(TALK_TAIL_MS);
+            if self.buf.len() >= max_len.max(1) {
+                return Some(std::mem::take(&mut self.buf));
+            }
+            return None;
+        }
+        self.tail_left = self.tail_left.saturating_sub(frame.len());
+        if self.tail_left > 0 {
+            return None;
+        }
+        self.active = false;
+        let utterance = std::mem::take(&mut self.buf);
+        (self.held_len >= ms(TALK_MIN_MS)).then_some(utterance)
+    }
+}
+
 /// Levels of the input in frequency bands: what the spectrum view shows.
 pub struct SpectrumAnalyzer {
     fft: std::sync::Arc<dyn rustfft::Fft<f32>>,
@@ -388,6 +465,25 @@ pub fn decode_wav_mono(bytes: &[u8]) -> Result<(Vec<f32>, u32)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn push_to_talk_takes_what_is_held() {
+        let sr = 1000;
+        let mut p = PushToTalk::new(sr);
+        let frame = vec![0.1f32; 20];
+        let mut feed = |held: bool, n: usize| {
+            (0..n).filter_map(|_| p.push_frame(&frame, held, 10_000)).collect::<Vec<_>>()
+        };
+        assert!(feed(false, 20).is_empty());
+        assert!(feed(true, 25).is_empty());
+        // 150 ms before the press, 500 ms held, 80 ms after the release.
+        let got = feed(false, 10);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].len(), 150 + 500 + 80);
+        // A slip of the finger is dropped.
+        assert!(feed(true, 2).is_empty());
+        assert!(feed(false, 10).is_empty());
+    }
 
     #[test]
     fn silence_squeezed() {

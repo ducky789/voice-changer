@@ -43,6 +43,9 @@ pub struct VadConfig {
     pub silence_ms: u32,
     pub min_speech_ms: u32,
     pub max_utterance_s: f64,
+    /// Speak while holding Space instead of having the level find the
+    /// utterances: no wait of `silence_ms` after speech.
+    pub push_to_talk: bool,
 }
 
 impl Default for VadConfig {
@@ -55,6 +58,7 @@ impl Default for VadConfig {
             silence_ms: 300,
             min_speech_ms: 250,
             max_utterance_s: 15.0,
+            push_to_talk: true,
         }
     }
 }

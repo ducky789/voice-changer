@@ -71,11 +71,11 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else if app.editing {
         " Enter:読み上げ  Esc:入力終了"
     } else if app.in_menu {
-        " Space:開始/停止 ↑↓:メニュー Enter/→:開く 1-5:ページ i:文字入力 t:翻訳 e:字幕 x:再生中止 m:ミュート ?:ヘルプ q:終了"
+        " p:開始/停止 Space:押して話す ↑↓:メニュー Enter/→:開く 1-5:ページ i:文字入力 t:翻訳 e:字幕 x:再生中止 m:ミュート ?:ヘルプ q:終了"
     } else if app.focus == Focus::Params {
-        " Space:開始/停止 ↑↓:選択 ←→:調整 d:既定値 Esc/Tab:メニューへ i:文字入力 t:翻訳 e:字幕 ?:ヘルプ q:終了"
+        " p:開始/停止 Space:押して話す ↑↓:選択 ←→:調整 d:既定値 Esc/Tab:メニューへ i:文字入力 t:翻訳 e:字幕 ?:ヘルプ q:終了"
     } else {
-        " Space:開始/停止 ↑↓:選択 Enter:決定 Esc/←:メニューへ i:文字入力 t:翻訳 e:字幕 ?:ヘルプ q:終了"
+        " p:開始/停止 Space:押して話す ↑↓:選択 Enter:決定 Esc/←:メニューへ i:文字入力 t:翻訳 e:字幕 ?:ヘルプ q:終了"
     };
     f.render_widget(Paragraph::new(keys).dark_gray(), help);
 
@@ -268,7 +268,7 @@ fn draw_spectrum_panel(
     f.render_widget(outer, area);
     if !app.running() {
         f.render_widget(
-            Paragraph::new("Space で変換を開始すると、音の周波数分布がここに表示されます")
+            Paragraph::new("p で変換を開始すると、音の周波数分布がここに表示されます")
                 .dark_gray(),
             inner,
         );
@@ -537,7 +537,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
     let height = area.height.saturating_sub(2) as usize;
     let lines = if app.transcript.is_empty() {
         vec![Line::styled(
-            "話した内容がここに表示されます(Space で変換を開始)",
+            "話した内容がここに表示されます(p で変換を開始し、Space を押している間に話す)",
             Style::new().dark_gray(),
         )]
     } else {
@@ -673,7 +673,8 @@ fn draw_input(f: &mut Frame, app: &App, area: Rect) {
 
 fn draw_help(f: &mut Frame) {
     let text = vec![
-        Line::from("Space        変換の開始 / 停止"),
+        Line::from("p            変換の開始 / 停止"),
+        Line::from("Space        押している間に話す (設定の「話し方」)"),
         Line::from("↑↓ / j k     メニュー・リストの移動"),
         Line::from("Enter / →    メニューのページを開く"),
         Line::from("Esc / Tab    メニューに戻る"),

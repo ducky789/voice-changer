@@ -16,7 +16,10 @@ use std::time::Duration;
 
 use anyhow::Result;
 use clap::Parser;
-use ratatui::crossterm::event::{self, Event, KeyEventKind};
+use ratatui::crossterm::event::{
+    self, DisableFocusChange, EnableFocusChange, Event, KeyboardEnhancementFlags,
+    PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
+};
 
 use crate::app::App;
 use crate::config::Config;
@@ -169,8 +172,33 @@ fn main() -> Result<()> {
     }
 
     let mut terminal = ratatui::init();
+    // Key releases (kitty keyboard protocol) for push-to-talk, and focus
+    // changes so that a release missed in another window does not keep
+    // the microphone open.
+    let enhanced = matches!(
+        ratatui::crossterm::terminal::supports_keyboard_enhancement(),
+        Ok(true)
+    );
+    let _ = ratatui::crossterm::execute!(std::io::stdout(), EnableFocusChange);
+    if enhanced {
+        let _ = ratatui::crossterm::execute!(
+            std::io::stdout(),
+            PushKeyboardEnhancementFlags(
+                KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
+                    | KeyboardEnhancementFlags::REPORT_EVENT_TYPES
+            )
+        );
+    }
+    app.set_key_releases(enhanced);
+    let restore_keys = move || {
+        if enhanced {
+            let _ = ratatui::crossterm::execute!(std::io::stdout(), PopKeyboardEnhancementFlags);
+        }
+        let _ = ratatui::crossterm::execute!(std::io::stdout(), DisableFocusChange);
+    };
     let default_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        restore_keys();
         ratatui::restore();
         if let Some(fd) = saved_stderr {
             restore_stderr(fd);
@@ -178,6 +206,7 @@ fn main() -> Result<()> {
         default_hook(info);
     }));
     let result = run(&mut terminal, &mut app);
+    restore_keys();
     ratatui::restore();
     if let Some(fd) = saved_stderr {
         restore_stderr(fd);
@@ -411,11 +440,12 @@ fn run(terminal: &mut ratatui::DefaultTerminal, app: &mut App) -> Result<()> {
     while !app.quit {
         app.tick();
         terminal.draw(|f| ui::draw(f, app))?;
-        if event::poll(Duration::from_millis(33))?
-            && let Event::Key(key) = event::read()?
-            && key.kind == KeyEventKind::Press
-        {
-            app.on_key(key);
+        if event::poll(Duration::from_millis(33))? {
+            match event::read()? {
+                Event::Key(key) => app.on_key_event(key),
+                Event::FocusLost => app.release_talk(),
+                _ => {}
+            }
         }
     }
     Ok(())
