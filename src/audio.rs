@@ -37,6 +37,9 @@ pub enum Event {
     Recognized {
         id: u64,
         text: String,
+        /// Safe mode: not queued for synthesis until the user confirms it
+        /// (`Session::speak_as`).
+        held: bool,
     },
     /// The user's speech translated into the target language.
     Translated {
@@ -355,6 +358,13 @@ impl Session {
     /// used in the `Translated` / `Spoken` events.
     pub fn speak(&self, text: String) -> u64 {
         let id = next_utterance_id();
+        self.speak_as(id, text);
+        id
+    }
+
+    /// Queues text for synthesis under an existing id (a recognized
+    /// utterance held by safe mode and confirmed by the user).
+    pub fn speak_as(&self, id: u64, text: String) {
         let generation = self.flush_gen.load(Ordering::SeqCst);
         let _ = self.tts_tx.send(TtsJob {
             id,
@@ -362,7 +372,6 @@ impl Session {
             generation,
             heard: None,
         });
-        id
     }
 
     /// Stops playback and drops everything queued for synthesis.
@@ -617,11 +626,14 @@ fn spawn_stt(
                 continue;
             }
             let id = next_utterance_id();
+            let muted = muted.load(Ordering::Relaxed);
+            let held = snapshot.safe_mode && !muted;
             let _ = events.send(Event::Recognized {
                 id,
                 text: text.clone(),
+                held,
             });
-            if !muted.load(Ordering::Relaxed) {
+            if !muted && !held {
                 let generation = flush_gen.load(Ordering::SeqCst);
                 if tts_tx
                     .send(TtsJob {

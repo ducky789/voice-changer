@@ -172,6 +172,22 @@ pub const PARAMS: &[ParamSpec] = &[
         },
     },
     ParamSpec {
+        label: "safeモード",
+        min: 0.0,
+        max: 1.0,
+        step: 1.0,
+        default: 0.0,
+        get: |c| if c.safe_mode { 1.0 } else { 0.0 },
+        set: |c, v| c.safe_mode = v >= 0.5,
+        fmt: |v| {
+            if v >= 0.5 {
+                "確認してから読む".into()
+            } else {
+                "オフ".into()
+            }
+        },
+    },
+    ParamSpec {
         label: "VADしきい値",
         min: -70.0,
         max: -10.0,
@@ -417,6 +433,18 @@ pub struct TranscriptLine {
     pub translation: Option<String>,
     /// Playback has started.
     pub spoken: bool,
+    pub state: Confirm,
+}
+
+/// Safe mode: whether a recognized utterance may be spoken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Confirm {
+    /// Spoken without asking (safe mode off, or typed text).
+    None,
+    /// Waiting for Enter (speak) or Delete (drop).
+    Waiting,
+    Accepted,
+    Dropped,
 }
 
 pub struct LogLine {
@@ -656,8 +684,11 @@ impl App {
                     };
                     self.log(level, tag, text)
                 }
-                Event::Recognized { id, text } => {
+                Event::Recognized { id, text, held } => {
                     self.push_transcript(id, false, text.clone());
+                    if held && let Some(t) = self.transcript_mut(id) {
+                        t.state = Confirm::Waiting;
+                    }
                     self.log(Level::Info, "認識", text);
                 }
                 Event::Translated { id, text } => {
@@ -788,6 +819,40 @@ impl App {
     pub fn stop(&mut self) {
         if self.session.take().is_some() {
             self.log(Level::Info, "状態", "変換停止");
+        }
+        // Nothing left to speak them with.
+        for t in &mut self.transcript {
+            if t.state == Confirm::Waiting {
+                t.state = Confirm::Dropped;
+            }
+        }
+    }
+
+    /// The oldest utterance waiting for confirmation in safe mode.
+    pub fn waiting(&self) -> Option<&TranscriptLine> {
+        self.transcript.iter().find(|t| t.state == Confirm::Waiting)
+    }
+
+    /// Safe mode: speaks (Enter) or drops (Delete) the oldest utterance
+    /// waiting for confirmation.
+    fn confirm(&mut self, accept: bool) {
+        let Some(t) = self
+            .transcript
+            .iter_mut()
+            .find(|t| t.state == Confirm::Waiting)
+        else {
+            return;
+        };
+        let (id, text) = (t.id, t.text.clone());
+        if accept {
+            t.state = Confirm::Accepted;
+            if let Some(s) = &self.session {
+                s.speak_as(id, text.clone());
+            }
+            self.log(Level::Info, "確認", format!("読み上げ: {text}"));
+        } else {
+            t.state = Confirm::Dropped;
+            self.log(Level::Info, "確認", format!("破棄: {text}"));
         }
     }
 
@@ -983,6 +1048,7 @@ impl App {
             text,
             translation: None,
             spoken: false,
+            state: Confirm::None,
         });
     }
 
@@ -1099,6 +1165,13 @@ impl App {
             self.show_help = false;
             return;
         }
+        if self.waiting().is_some() {
+            match key.code {
+                KeyCode::Enter => return self.confirm(true),
+                KeyCode::Delete | KeyCode::Backspace => return self.confirm(false),
+                _ => {}
+            }
+        }
         let big = if key.modifiers.contains(KeyModifiers::SHIFT) {
             10.0
         } else {
@@ -1197,6 +1270,19 @@ impl App {
                 } else {
                     self.start_listening()
                 }
+            }
+            KeyCode::Char('c') => {
+                let on = {
+                    let mut c = self.config();
+                    c.safe_mode = !c.safe_mode;
+                    c.safe_mode
+                };
+                let msg = if on {
+                    "safeモード: 認識した文を Enter で読み上げ、Delete で破棄します"
+                } else {
+                    "safeモード オフ"
+                };
+                self.log(Level::Info, "状態", msg);
             }
             KeyCode::Char('s') => self.save(),
             KeyCode::Char('?') => self.show_help = true,

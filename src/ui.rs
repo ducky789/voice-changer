@@ -8,7 +8,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::canvas::{Canvas, Line as CanvasLine, Points};
 use ratatui::widgets::{Block, BorderType, Clear, List, ListItem, ListState, Paragraph, Wrap};
 
-use crate::app::{App, Focus, PARAMS, TEXT_PARAMS};
+use crate::app::{App, Confirm, Focus, PARAMS, TEXT_PARAMS};
 use crate::audio::{DeviceEntry, Level};
 
 const METER_MIN_DB: f32 = -70.0;
@@ -66,10 +66,13 @@ pub fn draw(f: &mut Frame, app: &App) {
     draw_logs(f, app, logs);
     draw_input(f, app, input);
 
+    let waiting = app.waiting().is_some();
     let keys = if app.editing_param.is_some() {
         " Enter:決定  Esc:取り消し"
     } else if app.editing {
         " Enter:読み上げ  Esc:入力終了"
+    } else if waiting {
+        " safeモード  Enter:読み上げる  Delete/Backspace:破棄  p:開始/停止 Space:押して話す c:safeモード ?:ヘルプ q:終了"
     } else if app.in_menu {
         " p:開始/停止 Space:押して話す ↑↓:メニュー Enter/→:開く 1-5:ページ i:文字入力 t:翻訳 e:字幕 x:再生中止 m:ミュート ?:ヘルプ q:終了"
     } else if app.focus == Focus::Params {
@@ -532,7 +535,12 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
         }
         s
     };
-    let title = format!("認識した発言 {state}");
+    let safe = if app.config().safe_mode {
+        " [safeモード]"
+    } else {
+        ""
+    };
+    let title = format!("認識した発言{safe} {state}");
     let width = area.width.saturating_sub(2).max(1) as usize;
     let height = area.height.saturating_sub(2) as usize;
     let lines = if app.transcript.is_empty() {
@@ -546,13 +554,32 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
             .iter()
             .map(|t| {
                 let tag = if t.typed { "[入力] " } else { "" };
+                let text_style = match t.state {
+                    Confirm::Waiting => Style::new().bold().yellow(),
+                    Confirm::Dropped => Style::new().dark_gray().crossed_out(),
+                    _ => Style::new().bold(),
+                };
                 let mut first = vec![
                     Span::styled(format!("{} ", t.time), Style::new().dark_gray()),
                     Span::styled(tag, Style::new().cyan()),
-                    Span::styled(t.text.clone(), Style::new().bold()),
+                    Span::styled(t.text.clone(), text_style),
                 ];
                 if t.spoken {
                     first.push(Span::styled(" ♪", Style::new().green()));
+                }
+                match t.state {
+                    Confirm::Waiting if app.waiting().is_some_and(|w| w.id == t.id) => first
+                        .push(Span::styled(
+                            "  ← Enter:読み上げ / Delete:破棄",
+                            Style::new().black().on_yellow(),
+                        )),
+                    Confirm::Waiting => {
+                        first.push(Span::styled("  (確認待ち)", Style::new().yellow()))
+                    }
+                    Confirm::Dropped => {
+                        first.push(Span::styled(" 破棄", Style::new().dark_gray()))
+                    }
+                    _ => {}
                 }
                 let mut block = vec![Line::from(first)];
                 if let Some(tr) = &t.translation {
@@ -685,6 +712,8 @@ fn draw_help(f: &mut Frame) {
         Line::from("i / /        文字入力モード (Enter で読み上げ)"),
         Line::from("x            再生中止 (キューも空にする)"),
         Line::from("m            ミュート (認識のみ)"),
+        Line::from("c            safeモード: 認識した文を確認してから読む"),
+        Line::from("Enter / Del  safeモードで読み上げる / 破棄する"),
         Line::from("t            翻訳して話す (英語の声で読み上げ) のオン / オフ"),
         Line::from("e            字幕: イヤホンの音を文字にして翻訳する"),
         Line::from("r            デバイス一覧を読み直す (失敗した読み込みも再試行)"),

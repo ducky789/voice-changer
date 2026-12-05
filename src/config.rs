@@ -435,6 +435,9 @@ pub struct Config {
     pub tts_engine: TtsEngine,
     pub formant: FormantConfig,
     pub irodori: IrodoriConfig,
+    /// Safe mode: show each recognized utterance and speak it only after
+    /// Enter (Delete drops it).
+    pub safe_mode: bool,
 }
 
 impl Default for Config {
@@ -467,6 +470,7 @@ impl Default for Config {
             tts_engine: TtsEngine::default(),
             formant: FormantConfig::default(),
             irodori: IrodoriConfig::default(),
+            safe_mode: false,
         }
     }
 }
