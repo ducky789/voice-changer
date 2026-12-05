@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 
-use crate::audio::{self, DeviceEntry, Event, Level, Meters, Session};
+use crate::audio::{self, DeviceEntry, Event, Level, Meters, Session, Talk};
 use crate::config::{Config, IrodoriVoice};
 use crate::config::TtsEngine;
 use crate::engines::Style;
@@ -421,6 +421,10 @@ pub struct SubtitleLine {
     pub sub: Subtitle,
 }
 
+/// Safe mode: a press of Space shorter than this speaks the waiting
+/// sentence; a longer one records a new sentence instead.
+const TAP: std::time::Duration = std::time::Duration::from_millis(300);
+
 /// Utterances kept for the transcript panel.
 const MAX_TRANSCRIPT: usize = 200;
 
@@ -441,7 +445,7 @@ pub struct TranscriptLine {
 pub enum Confirm {
     /// Spoken without asking (safe mode off, or typed text).
     None,
-    /// Waiting for Enter (speak) or Delete (drop).
+    /// Waiting for a tap of Space (speak) or a new recording (drop).
     Waiting,
     Accepted,
     Dropped,
@@ -540,8 +544,12 @@ pub struct App {
     pub transcript: VecDeque<TranscriptLine>,
     pub meters: Arc<Meters>,
     pub muted: Arc<AtomicBool>,
-    /// The talk key (Space) is held: push-to-talk records.
-    pub talk: Arc<AtomicBool>,
+    /// The talk key (Space): push-to-talk records while it is held.
+    pub talk: Arc<Talk>,
+    /// Safe mode: when Space went down while a sentence was waiting. A
+    /// release before `TAP` speaks the sentence; holding longer records a
+    /// new one and drops it.
+    tap_since: Option<std::time::Instant>,
     /// The terminal reports key releases. Without them Space toggles
     /// talking instead of being held.
     key_releases: bool,
@@ -589,7 +597,8 @@ impl App {
             subtitles: VecDeque::new(),
             meters: Arc::new(Meters::default()),
             muted: Arc::new(AtomicBool::new(false)),
-            talk: Arc::new(AtomicBool::new(false)),
+            talk: Arc::new(Talk::default()),
+            tap_since: None,
             key_releases: false,
             logs: VecDeque::new(),
             editing: false,
@@ -674,6 +683,7 @@ impl App {
 
     /// Drains worker events and decays the level meters. Called every frame.
     pub fn tick(&mut self) {
+        self.check_tap();
         while let Ok(ev) = self.events_rx.try_recv() {
             match ev {
                 Event::Log(level, text) => {
@@ -685,6 +695,10 @@ impl App {
                     self.log(level, tag, text)
                 }
                 Event::Recognized { id, text, held } => {
+                    if held {
+                        // Recorded again: the new sentence replaces it.
+                        self.drop_waiting();
+                    }
                     self.push_transcript(id, false, text.clone());
                     if held && let Some(t) = self.transcript_mut(id) {
                         t.state = Confirm::Waiting;
@@ -774,7 +788,9 @@ impl App {
         }
         self.meters.recent.lock().unwrap().samples.clear();
         self.meters.recent_out.lock().unwrap().samples.clear();
-        self.talk.store(false, Ordering::SeqCst);
+        self.talk.held.store(false, Ordering::SeqCst);
+        self.talk.cancel.store(false, Ordering::SeqCst);
+        self.tap_since = None;
         match Session::start(
             self.cfg.clone(),
             self.meters.clone(),
@@ -833,9 +849,9 @@ impl App {
         self.transcript.iter().find(|t| t.state == Confirm::Waiting)
     }
 
-    /// Safe mode: speaks (Enter) or drops (Delete) the oldest utterance
-    /// waiting for confirmation.
-    fn confirm(&mut self, accept: bool) {
+    /// Safe mode: speaks the sentence waiting for confirmation (Space
+    /// tapped).
+    fn accept_waiting(&mut self) {
         let Some(t) = self
             .transcript
             .iter_mut()
@@ -843,16 +859,35 @@ impl App {
         else {
             return;
         };
+        t.state = Confirm::Accepted;
         let (id, text) = (t.id, t.text.clone());
-        if accept {
-            t.state = Confirm::Accepted;
-            if let Some(s) = &self.session {
-                s.speak_as(id, text.clone());
+        if let Some(s) = &self.session {
+            s.speak_as(id, text.clone());
+        }
+        self.log(Level::Info, "確認", format!("読み上げ: {text}"));
+    }
+
+    /// Safe mode: drops the sentences waiting for confirmation (recorded
+    /// again).
+    fn drop_waiting(&mut self) {
+        let mut dropped = Vec::new();
+        for t in &mut self.transcript {
+            if t.state == Confirm::Waiting {
+                t.state = Confirm::Dropped;
+                dropped.push(t.text.clone());
             }
-            self.log(Level::Info, "確認", format!("読み上げ: {text}"));
-        } else {
-            t.state = Confirm::Dropped;
+        }
+        for text in dropped {
             self.log(Level::Info, "確認", format!("破棄: {text}"));
+        }
+    }
+
+    /// Safe mode: Space held past `TAP` records a new sentence, so the
+    /// waiting one is dropped. Called every frame.
+    fn check_tap(&mut self) {
+        if self.tap_since.is_some_and(|t| t.elapsed() >= TAP) {
+            self.tap_since = None;
+            self.drop_waiting();
         }
     }
 
@@ -1101,12 +1136,22 @@ impl App {
     /// Stops talking (the window lost focus: the release may never come).
     pub fn release_talk(&mut self) {
         if self.key_releases {
-            self.talk.store(false, Ordering::SeqCst);
+            self.talk.held.store(false, Ordering::SeqCst);
+            self.tap_since = None;
         }
     }
 
     fn talk_key(&mut self, kind: KeyEventKind) {
-        if !self.config().vad.push_to_talk {
+        let push_to_talk = self.config().vad.push_to_talk;
+        let waiting = self.waiting().is_some();
+        // Safe mode without a hold to tell a tap from speech (level-based
+        // VAD, or no key releases while not talking): a press speaks.
+        let toggling_on = !self.key_releases && !self.talk.held.load(Ordering::SeqCst);
+        if waiting && kind == KeyEventKind::Press && (!push_to_talk || toggling_on) {
+            self.accept_waiting();
+            return;
+        }
+        if !push_to_talk {
             if kind == KeyEventKind::Press {
                 self.log(
                     Level::Info,
@@ -1123,10 +1168,21 @@ impl App {
             return;
         }
         match (kind, self.key_releases) {
-            (KeyEventKind::Press, true) => self.talk.store(true, Ordering::SeqCst),
-            (KeyEventKind::Release, true) => self.talk.store(false, Ordering::SeqCst),
+            (KeyEventKind::Press, true) => {
+                if !self.talk.held.swap(true, Ordering::SeqCst) && waiting {
+                    self.tap_since = Some(std::time::Instant::now());
+                }
+            }
+            (KeyEventKind::Release, true) => {
+                if self.tap_since.take().is_some_and(|t| t.elapsed() < TAP) {
+                    // A tap, not speech: drop what it recorded.
+                    self.talk.cancel.store(true, Ordering::SeqCst);
+                    self.accept_waiting();
+                }
+                self.talk.held.store(false, Ordering::SeqCst);
+            }
             (KeyEventKind::Press, false) => {
-                self.talk.fetch_xor(true, Ordering::SeqCst);
+                self.talk.held.fetch_xor(true, Ordering::SeqCst);
             }
             _ => {}
         }
@@ -1164,13 +1220,6 @@ impl App {
         if self.show_help {
             self.show_help = false;
             return;
-        }
-        if self.waiting().is_some() {
-            match key.code {
-                KeyCode::Enter => return self.confirm(true),
-                KeyCode::Delete | KeyCode::Backspace => return self.confirm(false),
-                _ => {}
-            }
         }
         let big = if key.modifiers.contains(KeyModifiers::SHIFT) {
             10.0
@@ -1278,7 +1327,7 @@ impl App {
                     c.safe_mode
                 };
                 let msg = if on {
-                    "safeモード: 認識した文を Enter で読み上げ、Delete で破棄します"
+                    "safeモード: 認識した文は Space を短く押すと読み上げ、長押しで録り直すと破棄します"
                 } else {
                     "safeモード オフ"
                 };

@@ -259,6 +259,17 @@ fn timing_text(silence_ms: u32, heard: Option<(Instant, Duration)>, synth: Durat
     }
 }
 
+/// The talk key, shared by the UI and the VAD thread.
+#[derive(Debug, Default)]
+pub struct Talk {
+    /// Held: push-to-talk records.
+    pub held: AtomicBool,
+    /// Drop what the current press records (it was a tap that confirmed a
+    /// sentence in safe mode, not speech). Cleared when that press's
+    /// utterance ends.
+    pub cancel: AtomicBool,
+}
+
 /// A new id for an utterance (recognized or typed).
 fn next_utterance_id() -> u64 {
     static NEXT: AtomicU64 = AtomicU64::new(1);
@@ -270,7 +281,7 @@ impl Session {
         cfg: Arc<Mutex<Config>>,
         meters: Arc<Meters>,
         muted: Arc<AtomicBool>,
-        talk: Arc<AtomicBool>,
+        talk: Arc<Talk>,
         events: Sender<Event>,
     ) -> Result<Self> {
         let (in_name, out_name) = {
@@ -516,7 +527,7 @@ pub(crate) fn spawn_vad(
     cfg: Arc<Mutex<Config>>,
     meters: Arc<Meters>,
     stop: Arc<AtomicBool>,
-    talk: Option<Arc<AtomicBool>>,
+    talk: Option<Arc<Talk>>,
     stt_tx: Sender<Vec<f32>>,
 ) {
     thread::spawn(move || {
@@ -538,7 +549,7 @@ pub(crate) fn spawn_vad(
             let held = talk
                 .as_ref()
                 .filter(|_| vad_cfg.push_to_talk)
-                .map(|t| t.load(Ordering::Relaxed));
+                .map(|t| t.held.load(Ordering::Relaxed));
             let utterance = match held {
                 Some(held) => {
                     let max_len = (vad_cfg.max_utterance_s * rate as f64) as usize;
@@ -550,7 +561,9 @@ pub(crate) fn spawn_vad(
             // No threshold line on the meter while the key decides.
             let threshold = if held.is_some() { 0 } else { (vad.threshold_db() as f32).to_bits() };
             meters.vad_threshold.store(threshold, Ordering::Relaxed);
-            if let Some(utterance) = utterance {
+            let ptt_done = held.is_some() && !ptt.in_speech();
+            let cancelled = ptt_done && talk.as_ref().is_some_and(|t| t.cancel.swap(false, Ordering::SeqCst));
+            if let Some(utterance) = utterance.filter(|_| !cancelled) {
                 meters.pending.fetch_add(1, Ordering::Relaxed);
                 let resampled = dsp::resample(&utterance, rate, engines::WHISPER_SAMPLE_RATE);
                 if stt_tx.send(resampled).is_err() {

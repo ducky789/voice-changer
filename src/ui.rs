@@ -72,7 +72,7 @@ pub fn draw(f: &mut Frame, app: &App) {
     } else if app.editing {
         " Enter:読み上げ  Esc:入力終了"
     } else if waiting {
-        " safeモード  Enter:読み上げる  Delete/Backspace:破棄  p:開始/停止 Space:押して話す c:safeモード ?:ヘルプ q:終了"
+        " safeモード  Space短押し:読み上げる  Space長押し:録り直す(破棄)  p:開始/停止 c:safeモード ?:ヘルプ q:終了"
     } else if app.in_menu {
         " p:開始/停止 Space:押して話す ↑↓:メニュー Enter/→:開く 1-5:ページ i:文字入力 t:翻訳 e:字幕 x:再生中止 m:ミュート ?:ヘルプ q:終了"
     } else if app.focus == Focus::Params {
@@ -570,7 +570,7 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                 match t.state {
                     Confirm::Waiting if app.waiting().is_some_and(|w| w.id == t.id) => first
                         .push(Span::styled(
-                            "  ← Enter:読み上げ / Delete:破棄",
+                            "  ← Space短押し:読み上げ / 長押し:録り直す",
                             Style::new().black().on_yellow(),
                         )),
                     Confirm::Waiting => {
@@ -713,7 +713,7 @@ fn draw_help(f: &mut Frame) {
         Line::from("x            再生中止 (キューも空にする)"),
         Line::from("m            ミュート (認識のみ)"),
         Line::from("c            safeモード: 認識した文を確認してから読む"),
-        Line::from("Enter / Del  safeモードで読み上げる / 破棄する"),
+        Line::from("Space        safeモード: 短く押すと読み上げ、長押しで録り直し"),
         Line::from("t            翻訳して話す (英語の声で読み上げ) のオン / オフ"),
         Line::from("e            字幕: イヤホンの音を文字にして翻訳する"),
         Line::from("r            デバイス一覧を読み直す (失敗した読み込みも再試行)"),
