@@ -2,7 +2,7 @@
 //! (mic -> VAD -> whisper -> VOICEVOX -> output device, or with translation
 //! on: whisper -> LLM translation -> Kokoro -> output device).
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
@@ -57,6 +57,10 @@ pub enum Event {
     VoicevoxReady(bool),
     WhisperReady(bool),
     TranslatorReady(bool),
+    /// Safe mode: the audio of a held utterance is ready to play.
+    Prepared {
+        id: u64,
+    },
     /// A line of the earphone subtitles.
     Subtitle(crate::listen::Subtitle),
     Styles(Vec<crate::engines::Style>),
@@ -226,6 +230,9 @@ pub struct Session {
     flush_gen: Arc<AtomicU64>,
     flush_now: Arc<AtomicBool>,
     tts_tx: Sender<TtsJob>,
+    /// Safe mode: held utterances the user dropped (their prepared audio
+    /// is thrown away, or not made).
+    discarded: Arc<Mutex<HashSet<u64>>>,
     pub input_name: String,
     pub output_name: String,
     pub input_rate: u32,
@@ -239,6 +246,24 @@ struct TtsJob {
     /// For recognized speech: when the VAD handed the utterance over (the
     /// end of speech plus `silence_ms`) and how long recognition took.
     heard: Option<(Instant, Duration)>,
+    kind: JobKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum JobKind {
+    /// Synthesize and play.
+    Speak,
+    /// Safe mode: synthesize now, play on `Play` (the user's confirmation).
+    Prepare,
+    /// Play what `Prepare` made for the id.
+    Play,
+}
+
+/// Audio made in advance for a held utterance: the pieces as
+/// (spoken text, voice, samples), and how long synthesis took.
+struct Prepared {
+    pieces: Vec<(String, Option<String>, Vec<f32>)>,
+    synth: Duration,
 }
 
 /// "無音待ち 0.60 + 認識 1.10 + 合成 0.80 = 2.50 秒": the delay from the
@@ -321,6 +346,7 @@ impl Session {
 
         let (stt_tx, stt_rx) = mpsc::channel::<Vec<f32>>();
         let (tts_tx, tts_rx) = mpsc::channel::<TtsJob>();
+        let discarded = Arc::new(Mutex::new(HashSet::new()));
 
         spawn_vad(
             in_cons,
@@ -348,6 +374,7 @@ impl Session {
             meters,
             stop.clone(),
             flush_gen.clone(),
+            discarded.clone(),
             events,
         );
 
@@ -358,6 +385,7 @@ impl Session {
             flush_gen,
             flush_now,
             tts_tx,
+            discarded,
             input_name: device_id(&in_dev),
             output_name: device_id(&out_dev),
             input_rate,
@@ -369,20 +397,33 @@ impl Session {
     /// used in the `Translated` / `Spoken` events.
     pub fn speak(&self, text: String) -> u64 {
         let id = next_utterance_id();
-        self.speak_as(id, text);
-        id
-    }
-
-    /// Queues text for synthesis under an existing id (a recognized
-    /// utterance held by safe mode and confirmed by the user).
-    pub fn speak_as(&self, id: u64, text: String) {
         let generation = self.flush_gen.load(Ordering::SeqCst);
         let _ = self.tts_tx.send(TtsJob {
             id,
             text,
             generation,
             heard: None,
+            kind: JobKind::Speak,
         });
+        id
+    }
+
+    /// Safe mode: plays a held utterance that the user confirmed (its
+    /// audio was made in advance, or is still being made).
+    pub fn play_prepared(&self, id: u64) {
+        let generation = self.flush_gen.load(Ordering::SeqCst);
+        let _ = self.tts_tx.send(TtsJob {
+            id,
+            text: String::new(),
+            generation,
+            heard: None,
+            kind: JobKind::Play,
+        });
+    }
+
+    /// Safe mode: drops a held utterance and the audio made for it.
+    pub fn discard_prepared(&self, id: u64) {
+        self.discarded.lock().unwrap().insert(id);
     }
 
     /// Stops playback and drops everything queued for synthesis.
@@ -641,27 +682,46 @@ fn spawn_stt(
             let id = next_utterance_id();
             let muted = muted.load(Ordering::Relaxed);
             let held = snapshot.safe_mode && !muted;
-            let _ = events.send(Event::Recognized {
-                id,
-                text: text.clone(),
-                held,
-            });
-            if !muted && !held {
+            if !muted {
+                // Before `Recognized`: the UI's `Play` must come after it.
                 let generation = flush_gen.load(Ordering::SeqCst);
                 if tts_tx
                     .send(TtsJob {
                         id,
-                        text,
+                        text: text.clone(),
                         generation,
                         heard: Some((heard_at, recognize)),
+                        kind: if held { JobKind::Prepare } else { JobKind::Speak },
                     })
                     .is_err()
                 {
                     break;
                 }
             }
+            let _ = events.send(Event::Recognized { id, text, held });
         }
     });
+}
+
+/// Writes samples into the output ring, waiting for room. Returns false
+/// when told to stop first.
+fn push_samples(
+    prod: &mut ringbuf::HeapProd<f32>,
+    samples: &[f32],
+    cancelled: &dyn Fn() -> bool,
+) -> bool {
+    let mut rest = samples;
+    while !rest.is_empty() {
+        if cancelled() {
+            return false;
+        }
+        let n = prod.push_slice(rest);
+        rest = &rest[n..];
+        if !rest.is_empty() {
+            thread::sleep(Duration::from_millis(20));
+        }
+    }
+    true
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -673,60 +733,119 @@ fn spawn_tts(
     meters: Arc<Meters>,
     stop: Arc<AtomicBool>,
     flush_gen: Arc<AtomicU64>,
+    discarded: Arc<Mutex<HashSet<u64>>>,
     events: Sender<Event>,
 ) {
     thread::spawn(move || {
+        let mut prepared: HashMap<u64, Prepared> = HashMap::new();
         for job in rx {
-            let stale = || flush_gen.load(Ordering::SeqCst) != job.generation;
             if stop.load(Ordering::Relaxed) {
                 break;
             }
-            if stale() {
-                continue;
+            {
+                let gone = discarded.lock().unwrap();
+                prepared.retain(|id, _| !gone.contains(id));
             }
-            let snapshot = cfg.lock().unwrap().clone();
-            meters.pending.fetch_add(1, Ordering::Relaxed);
-            let synth_start = Instant::now();
-            let mut started = false;
-            // Queues one piece of audio; the first one announces playback.
-            let mut play = |text: &str, voice: Option<String>, samples: Vec<f32>| -> bool {
-                if stop.load(Ordering::Relaxed) || stale() {
-                    return false;
-                }
-                if !started {
-                    started = true;
-                    let _ = events.send(Event::Spoken {
-                        id: job.id,
-                        text: text.to_string(),
-                        voice,
-                        timing: timing_text(
-                            if snapshot.vad.push_to_talk {
-                                dsp::TALK_TAIL_MS
-                            } else {
-                                snapshot.vad.silence_ms
-                            },
-                            job.heard,
-                            synth_start.elapsed(),
-                        ),
-                    });
-                }
-                let mut rest = &samples[..];
-                while !rest.is_empty() {
-                    if stop.load(Ordering::Relaxed) || stale() {
-                        return false;
+            let is_discarded = || discarded.lock().unwrap().contains(&job.id);
+            let stale = || flush_gen.load(Ordering::SeqCst) != job.generation;
+            let cancelled = || stop.load(Ordering::Relaxed) || stale();
+            match job.kind {
+                JobKind::Prepare => {
+                    // Not stopped by a flush: playback has not started.
+                    if is_discarded() {
+                        continue;
                     }
-                    let n = prod.push_slice(rest);
-                    rest = &rest[n..];
-                    if !rest.is_empty() {
-                        thread::sleep(Duration::from_millis(20));
+                    let snapshot = cfg.lock().unwrap().clone();
+                    meters.pending.fetch_add(1, Ordering::Relaxed);
+                    let synth_start = Instant::now();
+                    let mut pieces = Vec::new();
+                    let mut keep = |text: &str, voice: Option<String>, samples: Vec<f32>| {
+                        pieces.push((text.to_string(), voice, samples));
+                        !stop.load(Ordering::Relaxed) && !is_discarded()
+                    };
+                    let result =
+                        synthesize_job(&snapshot, job.id, &job.text, rate, &events, &mut keep);
+                    meters.pending.fetch_sub(1, Ordering::Relaxed);
+                    match result {
+                        Ok(()) if !is_discarded() => {
+                            prepared.insert(
+                                job.id,
+                                Prepared {
+                                    pieces,
+                                    synth: synth_start.elapsed(),
+                                },
+                            );
+                            let _ = events.send(Event::Prepared { id: job.id });
+                        }
+                        Ok(()) => {}
+                        Err(e) => {
+                            let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));
+                        }
                     }
                 }
-                true
-            };
-            let result = synthesize_job(&snapshot, job.id, &job.text, rate, &events, &mut play);
-            meters.pending.fetch_sub(1, Ordering::Relaxed);
-            if let Err(e) = result {
-                let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));
+                JobKind::Play => {
+                    if stale() {
+                        continue;
+                    }
+                    let Some(p) = prepared.remove(&job.id) else {
+                        continue;
+                    };
+                    for (i, (text, voice, samples)) in p.pieces.into_iter().enumerate() {
+                        if i == 0 {
+                            let _ = events.send(Event::Spoken {
+                                id: job.id,
+                                text,
+                                voice,
+                                timing: format!(
+                                    "確認待ちの間に合成 {:.2} 秒",
+                                    p.synth.as_secs_f32()
+                                ),
+                            });
+                        }
+                        if !push_samples(&mut prod, &samples, &cancelled) {
+                            break;
+                        }
+                    }
+                }
+                JobKind::Speak => {
+                    if stale() {
+                        continue;
+                    }
+                    let snapshot = cfg.lock().unwrap().clone();
+                    meters.pending.fetch_add(1, Ordering::Relaxed);
+                    let synth_start = Instant::now();
+                    let mut started = false;
+                    // Queues one piece of audio; the first one announces playback.
+                    let mut play = |text: &str, voice: Option<String>, samples: Vec<f32>| -> bool {
+                        if cancelled() {
+                            return false;
+                        }
+                        if !started {
+                            started = true;
+                            let _ = events.send(Event::Spoken {
+                                id: job.id,
+                                text: text.to_string(),
+                                voice,
+                                timing: timing_text(
+                                    if snapshot.vad.push_to_talk {
+                                        dsp::TALK_TAIL_MS
+                                    } else {
+                                        snapshot.vad.silence_ms
+                                    },
+                                    job.heard,
+                                    synth_start.elapsed(),
+                                ),
+                            });
+                        }
+                        push_samples(&mut prod, &samples, &cancelled)
+                    };
+                    let result =
+                        synthesize_job(&snapshot, job.id, &job.text, rate, &events, &mut play);
+                    meters.pending.fetch_sub(1, Ordering::Relaxed);
+                    if let Err(e) = result {
+                        let _ = events.send(Event::Log(Level::Error, format!("{e:#}")));
+                    }
+                }
             }
         }
     });

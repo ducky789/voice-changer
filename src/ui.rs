@@ -567,6 +567,13 @@ fn draw_transcript(f: &mut Frame, app: &App, area: Rect) {
                 if t.spoken {
                     first.push(Span::styled(" ♪", Style::new().green()));
                 }
+                if t.state == Confirm::Waiting {
+                    first.push(if t.prepared {
+                        Span::styled(" ✓合成済み", Style::new().green())
+                    } else {
+                        Span::styled(" 合成中…", Style::new().dark_gray())
+                    });
+                }
                 match t.state {
                     Confirm::Waiting if app.waiting().is_some_and(|w| w.id == t.id) => first
                         .push(Span::styled(

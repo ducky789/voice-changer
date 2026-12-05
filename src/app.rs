@@ -438,6 +438,8 @@ pub struct TranscriptLine {
     /// Playback has started.
     pub spoken: bool,
     pub state: Confirm,
+    /// Safe mode: the audio was made in advance and is ready to play.
+    pub prepared: bool,
 }
 
 /// Safe mode: whether a recognized utterance may be spoken.
@@ -550,6 +552,8 @@ pub struct App {
     /// release before `TAP` speaks the sentence; holding longer records a
     /// new one and drops it.
     tap_since: Option<std::time::Instant>,
+    /// Safe mode: audio that was ready before its `Recognized` event.
+    prepared_early: std::collections::HashSet<u64>,
     /// The terminal reports key releases. Without them Space toggles
     /// talking instead of being held.
     key_releases: bool,
@@ -599,6 +603,7 @@ impl App {
             muted: Arc::new(AtomicBool::new(false)),
             talk: Arc::new(Talk::default()),
             tap_since: None,
+            prepared_early: Default::default(),
             key_releases: false,
             logs: VecDeque::new(),
             editing: false,
@@ -700,11 +705,19 @@ impl App {
                         self.drop_waiting();
                     }
                     self.push_transcript(id, false, text.clone());
+                    let ready = self.prepared_early.remove(&id);
                     if held && let Some(t) = self.transcript_mut(id) {
                         t.state = Confirm::Waiting;
+                        t.prepared = ready;
                     }
                     self.log(Level::Info, "認識", text);
                 }
+                Event::Prepared { id } => match self.transcript_mut(id) {
+                    Some(t) => t.prepared = true,
+                    None => {
+                        self.prepared_early.insert(id);
+                    }
+                },
                 Event::Translated { id, text } => {
                     if let Some(t) = self.transcript_mut(id) {
                         t.translation = Some(text.clone());
@@ -862,7 +875,7 @@ impl App {
         t.state = Confirm::Accepted;
         let (id, text) = (t.id, t.text.clone());
         if let Some(s) = &self.session {
-            s.speak_as(id, text.clone());
+            s.play_prepared(id);
         }
         self.log(Level::Info, "確認", format!("読み上げ: {text}"));
     }
@@ -874,6 +887,9 @@ impl App {
         for t in &mut self.transcript {
             if t.state == Confirm::Waiting {
                 t.state = Confirm::Dropped;
+                if let Some(s) = &self.session {
+                    s.discard_prepared(t.id);
+                }
                 dropped.push(t.text.clone());
             }
         }
@@ -1084,6 +1100,7 @@ impl App {
             translation: None,
             spoken: false,
             state: Confirm::None,
+            prepared: false,
         });
     }
 
