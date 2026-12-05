@@ -102,6 +102,27 @@ pub struct ListenConfig {
     pub whisper_model: String,
 }
 
+/// The synthesized voice also played on a second output (the user's
+/// headphones), for when the main output goes to a virtual microphone.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct MonitorConfig {
+    pub enabled: bool,
+    /// PipeWire sink node name; empty = the default output.
+    pub target: String,
+    pub volume: f64,
+}
+
+impl Default for MonitorConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            target: String::new(),
+            volume: 1.0,
+        }
+    }
+}
+
 fn is_default_whisper_model(m: &str) -> bool {
     m == DEFAULT_WHISPER_MODEL
 }
@@ -435,6 +456,7 @@ pub struct Config {
     pub tts_engine: TtsEngine,
     pub formant: FormantConfig,
     pub irodori: IrodoriConfig,
+    pub monitor: MonitorConfig,
     /// Safe mode: show each recognized utterance and speak it only after
     /// Enter (Delete drops it).
     pub safe_mode: bool,
@@ -470,6 +492,7 @@ impl Default for Config {
             tts_engine: TtsEngine::default(),
             formant: FormantConfig::default(),
             irodori: IrodoriConfig::default(),
+            monitor: MonitorConfig::default(),
             safe_mode: false,
         }
     }

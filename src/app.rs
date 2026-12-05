@@ -106,13 +106,24 @@ pub struct TextParam {
     pub label: &'static str,
     pub get: fn(&Config) -> String,
     pub set: fn(&mut Config, String),
+    /// Shown while the value is empty.
+    pub empty: &'static str,
 }
 
-pub const TEXT_PARAMS: &[TextParam] = &[TextParam {
-    label: "Irodori説明文",
-    get: |c| c.irodori.instruct.clone(),
-    set: |c, v| c.irodori.instruct = v,
-}];
+pub const TEXT_PARAMS: &[TextParam] = &[
+    TextParam {
+        label: "Irodori説明文",
+        get: |c| c.irodori.instruct.clone(),
+        set: |c, v| c.irodori.instruct = v,
+        empty: "(Enter で入力)",
+    },
+    TextParam {
+        label: "モニター出力先",
+        get: |c| c.monitor.target.clone(),
+        set: |c, v| c.monitor.target = v,
+        empty: "既定の出力 (Enter でシンク名を入力)",
+    },
+];
 
 pub const PARAMS: &[ParamSpec] = &[
     ParamSpec {
@@ -170,6 +181,32 @@ pub const PARAMS: &[ParamSpec] = &[
                 "自動判定".into()
             }
         },
+    },
+    ParamSpec {
+        label: "モニター",
+        min: 0.0,
+        max: 1.0,
+        step: 1.0,
+        default: 0.0,
+        get: |c| if c.monitor.enabled { 1.0 } else { 0.0 },
+        set: |c, v| c.monitor.enabled = v >= 0.5,
+        fmt: |v| {
+            if v >= 0.5 {
+                "自分にも聞かせる".into()
+            } else {
+                "オフ".into()
+            }
+        },
+    },
+    ParamSpec {
+        label: "モニター音量",
+        min: 0.0,
+        max: 2.0,
+        step: 0.05,
+        default: 1.0,
+        get: |c| c.monitor.volume,
+        set: |c, v| c.monitor.volume = v,
+        fmt: fmt2,
     },
     ParamSpec {
         label: "safeモード",
@@ -689,6 +726,8 @@ impl App {
     /// Drains worker events and decays the level meters. Called every frame.
     pub fn tick(&mut self) {
         self.check_tap();
+        let gain = self.config().monitor.volume as f32;
+        self.meters.monitor_gain.store(gain.to_bits(), Ordering::Relaxed);
         while let Ok(ev) = self.events_rx.try_recv() {
             match ev {
                 Event::Log(level, text) => {
@@ -812,10 +851,17 @@ impl App {
             self.events_tx.clone(),
         ) {
             Ok(s) => {
-                let msg = format!(
+                let mut msg = format!(
                     "変換開始: {} ({} Hz) → {} ({} Hz)",
                     s.input_name, s.input_rate, s.output_name, s.output_rate
                 );
+                if s.monitor.is_some() {
+                    let target = self.config().monitor.target.clone();
+                    msg.push_str(&format!(
+                        " + モニター {}",
+                        if target.is_empty() { "既定の出力" } else { &target }
+                    ));
+                }
                 self.session = Some(s);
                 self.log(Level::Info, "状態", msg);
             }
@@ -1002,15 +1048,18 @@ impl App {
             ((current + spec.step * steps) / spec.step).round() * spec.step
         };
         (spec.set)(&mut c, v.clamp(spec.min, spec.max));
+        let changed = (spec.get)(&c) != current;
         let reload = matches!(
             spec.label,
             "合成エンジン" | "Irodoriモデル" | "Irodoriの声"
-        )
-            && (spec.get)(&c) != current
+        ) && changed
             && c.tts_engine == TtsEngine::Irodori;
         drop(c);
         if reload {
             audio::spawn_irodori_init(self.cfg.clone(), self.events_tx.clone());
+        }
+        if spec.label == "モニター" && changed {
+            self.restart_if_running();
         }
     }
 
@@ -1042,14 +1091,21 @@ impl App {
         }
         let spec = &TEXT_PARAMS[i];
         let value = value.trim().to_string();
-        let reload = {
+        let (changed, irodori, monitor) = {
             let mut c = self.config();
             let changed = (spec.get)(&c) != value;
             (spec.set)(&mut c, value.clone());
-            changed && c.tts_engine == TtsEngine::Irodori
+            (changed, c.tts_engine == TtsEngine::Irodori, c.monitor.enabled)
         };
         self.log(Level::Info, "設定", format!("{}: {value}", spec.label));
-        if reload {
+        if !changed {
+            return;
+        }
+        if spec.label == "モニター出力先" {
+            if monitor {
+                self.restart_if_running();
+            }
+        } else if irodori {
             audio::spawn_irodori_init(self.cfg.clone(), self.events_tx.clone());
         }
     }
@@ -1336,6 +1392,20 @@ impl App {
                 } else {
                     self.start_listening()
                 }
+            }
+            KeyCode::Char('o') => {
+                let on = {
+                    let mut c = self.config();
+                    c.monitor.enabled = !c.monitor.enabled;
+                    c.monitor.enabled
+                };
+                let msg = if on {
+                    "モニター: 合成した声を自分の出力にも流します"
+                } else {
+                    "モニター オフ"
+                };
+                self.log(Level::Info, "状態", msg);
+                self.restart_if_running();
             }
             KeyCode::Char('c') => {
                 let on = {

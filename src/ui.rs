@@ -415,7 +415,7 @@ fn draw_params(f: &mut Frame, app: &App, area: Rect) {
             let pad = 12usize.saturating_sub(Line::raw(p.label).width());
             let value = (p.get)(&cfg);
             let value = if value.is_empty() {
-                Span::styled(" (Enter で入力)", Style::new().dark_gray())
+                Span::styled(format!(" {}", p.empty), Style::new().dark_gray())
             } else {
                 Span::raw(format!(" {value}"))
             };
@@ -719,6 +719,7 @@ fn draw_help(f: &mut Frame) {
         Line::from("i / /        文字入力モード (Enter で読み上げ)"),
         Line::from("x            再生中止 (キューも空にする)"),
         Line::from("m            ミュート (認識のみ)"),
+        Line::from("o            モニター: 合成した声を自分にも聞かせる"),
         Line::from("c            safeモード: 認識した文を確認してから読む"),
         Line::from("Space        safeモード: 短く押すと読み上げ、長押しで録り直し"),
         Line::from("t            翻訳して話す (英語の声で読み上げ) のオン / オフ"),

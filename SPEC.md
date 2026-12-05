@@ -270,6 +270,16 @@ VOICEVOX は日本語しか読めないので、翻訳した英語は **Kokoro-8
 
 開始時に、字幕用の whisper モデルと翻訳モデルを裏で読み込んでおく。
 
+### 3.6.1 モニター出力(自分にも聞かせる)
+
+出力デバイスを仮想マイク(Discord などに渡す `vc_out`)にすると、自分には合成した声が聞こえない。**モニター**(`monitor.enabled`、`o` キーまたは設定の「モニター」、既定でオフ)をオンにすると、同じ声をもう 1 つの出力(ヘッドホンなど)にも流す。
+
+- PipeWire に直接つなぐ再生ストリーム(`src/monitor.rs`、pipewire-rs)。ノード名 `vvc-monitor`、アプリ名 `vvc monitor` なので、本来の出力(ALSA 経由、アプリ名 `vvc`)とは別のストリームとして扱われる。pavucontrol で本来の出力を `vc_out` へ移しても、モニターは動かない(WirePlumber はそれぞれの行き先を覚える)。
+- 行き先は `monitor.target`(設定の「モニター出力先」)の PipeWire シンクのノード名。空なら既定の出力。
+- 合成スレッドが本来の出力のリングに書くたびに、同じサンプルをモニター用のリング(60 秒)にも書く。モニター側があふれても待たずに捨てるので、本来の出力は遅れない。
+- 音量は `monitor.volume`(設定の「モニター音量」、0〜2)。すぐに反映される。再生中止(`x`)はモニターも止める。
+- オン / オフと行き先を変えると、変換中なら開き直す。開けないときはエラーをログに出し、モニターなしで続ける。
+
 ### 3.7 遅延の目安
 
 発話の終わりから声が出るまで: `silence_ms`(既定 300ms、Space を押して話すときは離した後の 80ms)+ 認識時間 + 最初の部分の合成時間。再生のたびにログに「無音待ち 0.60 + 認識 0.80 + 合成 0.50 = 1.90 秒」のように内訳を出す。
@@ -366,6 +376,7 @@ Kokoro: 3.65 秒の英語を CPU で約 1.2 秒(初回の読み込みは約 0.9 
 | `x` | 再生中止(再生待ちも捨てる) |
 | `m` | ミュート切り替え(認識はするが読み上げない) |
 | `c` | safeモードの切り替え(3.2) |
+| `o` | モニター出力の切り替え(3.6.1) |
 | `Space`(safeモードで確認待ちのとき) | 短く押すと読み上げる / 長押しで録り直す(待ちの文は破棄) |
 | `t` | 翻訳して話すのオン / オフ |
 | `e` | 字幕の開始 / 停止 |
@@ -385,6 +396,8 @@ Kokoro: 3.65 秒の英語を CPU で約 1.2 秒(初回の読み込みは約 0.9 
 | 抑揚 | `voice.intonation_scale` | 0.00〜2.00 | 0.05 | 1.00 |
 | 音量 | `voice.volume_scale` | 0.00〜2.00 | 0.05 | 1.00 |
 | 話し方 | `vad.push_to_talk` | Spaceを押して話す / 自動判定 | — | Spaceを押して話す |
+| モニター | `monitor.enabled` | 自分にも聞かせる / オフ | — | オフ |
+| モニター音量 | `monitor.volume` | 0.00〜2.00 | 0.05 | 1.00 |
 | safeモード | `safe_mode` | 確認してから読む / オフ | — | オフ |
 | VAD しきい値 | `vad.threshold_db` | -70〜-10 dB | 1 | -40 dB(自動調整中は下限) |
 | 自動しきい値 | `vad.auto_threshold` | オン / オフ | — | オン |
@@ -400,6 +413,7 @@ Kokoro: 3.65 秒の英語を CPU で約 1.2 秒(初回の読み込みは約 0.9 
 | Irodori声の種 | `irodori.seed` | 1〜9999 | 1 | 1 |
 | Irodoriステップ | `irodori.steps` | 0(既定)〜40 | 1 | 既定 |
 | Irodori説明文 | `irodori.instruct` | 文字列(Enter で編集) | — | 若い女性の声。明るく、… |
+| モニター出力先 | `monitor.target` | PipeWire のシンク名(Enter で編集) | — | 空(既定の出力) |
 | 翻訳して話す | `translate.enabled` | オン / オフ | — | オフ |
 | 英語ボイス | `foreign_tts.speaker` | Kokoro の 11 声 | 1 | Bella (US, female) |
 
@@ -477,6 +491,11 @@ threads = 0
 enabled = false                     # 起動時に字幕を始める(e キー)
 source = ""                         # "" = 既定の出力 / "monitor:<シンク名>" / 入力ノード名
 whisper_model = "small"             # 多言語モデル(既定: CPU 版は small、GPU 版は large-v3-turbo-q5_0)
+
+[monitor]
+enabled = false                     # 合成した声を自分の出力にも流す(o キー)
+target = ""                         # PipeWire のシンク名。"" = 既定の出力
+volume = 1.0
 ```
 
 デバイスは cpal のデバイス ID(`alsa:pipewire` など)で保存する。`pipewire` のようにホスト名を省いた ID や、表示名でも見つけられる。
@@ -700,7 +719,6 @@ nix run .#vulkan                            # whisper を GPU(Vulkan)で動か�
 - 実行時に CPU を判定して SIMD の種類を選ぶ(今は x86-64-v3 固定)
 - sherpa-onnx などの逐次認識エンジンへの切り替え(話している途中から認識して遅延を減らす)
 - VOICEVOX のユーザー辞書の編集
-- 出力を物理デバイスと仮想マイクの両方へ同時に流す(モニター出力)
 - PipeWire ネイティブ(`pipewire-rs`)での入出力とノード名指定
 - GPU 版 ONNX Runtime での VOICEVOX 合成
 - 英語以外の読み上げ(Kokoro の多言語版や Piper の各言語のボイス。sherpa-onnx の同じ API で動く)

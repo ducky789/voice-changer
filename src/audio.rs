@@ -106,6 +106,8 @@ pub struct Meters {
     pub playing: AtomicBool,
     /// Utterances waiting for recognition or synthesis.
     pub pending: AtomicUsize,
+    /// Volume of the monitor output (f32 bits).
+    pub monitor_gain: Arc<AtomicU32>,
 }
 
 impl Meters {
@@ -233,6 +235,9 @@ pub struct Session {
     /// Safe mode: held utterances the user dropped (their prepared audio
     /// is thrown away, or not made).
     discarded: Arc<Mutex<HashSet<u64>>>,
+    monitor_flush: Arc<AtomicBool>,
+    /// The monitor output (`MonitorConfig`), when on and opened.
+    pub monitor: Option<crate::monitor::Monitor>,
     pub input_name: String,
     pub output_name: String,
     pub input_rate: u32,
@@ -348,6 +353,34 @@ impl Session {
         let (tts_tx, tts_rx) = mpsc::channel::<TtsJob>();
         let discarded = Arc::new(Mutex::new(HashSet::new()));
 
+        let monitor_cfg = cfg.lock().unwrap().monitor.clone();
+        let monitor_flush = Arc::new(AtomicBool::new(false));
+        meters
+            .monitor_gain
+            .store((monitor_cfg.volume as f32).to_bits(), Ordering::Relaxed);
+        let (monitor, monitor_prod) = if monitor_cfg.enabled {
+            let (prod, cons) = HeapRb::<f32>::new(output_rate as usize * 60).split();
+            match crate::monitor::Monitor::start(
+                &monitor_cfg.target,
+                output_rate,
+                cons,
+                meters.monitor_gain.clone(),
+                monitor_flush.clone(),
+                events.clone(),
+            ) {
+                Ok(m) => (Some(m), Some(prod)),
+                Err(e) => {
+                    let _ = events.send(Event::Log(
+                        Level::Error,
+                        format!("モニター出力を開けません: {e:#}"),
+                    ));
+                    (None, None)
+                }
+            }
+        } else {
+            (None, None)
+        };
+
         spawn_vad(
             in_cons,
             input_rate,
@@ -369,6 +402,7 @@ impl Session {
         spawn_tts(
             tts_rx,
             out_prod,
+            monitor_prod,
             output_rate,
             cfg,
             meters,
@@ -386,6 +420,8 @@ impl Session {
             flush_now,
             tts_tx,
             discarded,
+            monitor_flush,
+            monitor,
             input_name: device_id(&in_dev),
             output_name: device_id(&out_dev),
             input_rate,
@@ -430,6 +466,7 @@ impl Session {
     pub fn flush(&self) {
         self.flush_gen.fetch_add(1, Ordering::SeqCst);
         self.flush_now.store(true, Ordering::SeqCst);
+        self.monitor_flush.store(true, Ordering::SeqCst);
     }
 }
 
@@ -703,10 +740,12 @@ fn spawn_stt(
     });
 }
 
-/// Writes samples into the output ring, waiting for room. Returns false
-/// when told to stop first.
+/// Writes samples into the output ring, waiting for room, and the same
+/// samples at the same pace into the monitor ring (never waiting: what
+/// does not fit is dropped). Returns false when told to stop first.
 fn push_samples(
     prod: &mut ringbuf::HeapProd<f32>,
+    monitor: &mut Option<ringbuf::HeapProd<f32>>,
     samples: &[f32],
     cancelled: &dyn Fn() -> bool,
 ) -> bool {
@@ -716,6 +755,9 @@ fn push_samples(
             return false;
         }
         let n = prod.push_slice(rest);
+        if let Some(m) = monitor.as_mut() {
+            m.push_slice(&rest[..n]);
+        }
         rest = &rest[n..];
         if !rest.is_empty() {
             thread::sleep(Duration::from_millis(20));
@@ -728,6 +770,7 @@ fn push_samples(
 fn spawn_tts(
     rx: Receiver<TtsJob>,
     mut prod: ringbuf::HeapProd<f32>,
+    mut monitor: Option<ringbuf::HeapProd<f32>>,
     rate: u32,
     cfg: Arc<Mutex<Config>>,
     meters: Arc<Meters>,
@@ -802,7 +845,7 @@ fn spawn_tts(
                                 ),
                             });
                         }
-                        if !push_samples(&mut prod, &samples, &cancelled) {
+                        if !push_samples(&mut prod, &mut monitor, &samples, &cancelled) {
                             break;
                         }
                     }
@@ -837,7 +880,7 @@ fn spawn_tts(
                                 ),
                             });
                         }
-                        push_samples(&mut prod, &samples, &cancelled)
+                        push_samples(&mut prod, &mut monitor, &samples, &cancelled)
                     };
                     let result =
                         synthesize_job(&snapshot, job.id, &job.text, rate, &events, &mut play);

@@ -7,6 +7,7 @@ mod foreign_tts;
 mod formant;
 mod irodori;
 mod listen;
+mod monitor;
 mod translate;
 mod ui;
 mod vvcore;
