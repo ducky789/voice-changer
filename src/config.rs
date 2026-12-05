@@ -72,7 +72,7 @@ pub const ENV_DICT_DIR: &str = "VVCHANGER_OPEN_JTALK_DICT";
 pub const ENV_LLAMA_DIR: &str = "VVCHANGER_LLAMA_CPP";
 pub const ENV_SHERPA_DIR: &str = "VVCHANGER_SHERPA_ONNX";
 pub const ENV_KOKORO_DIR: &str = "VVCHANGER_KOKORO";
-pub const ENV_CRISPASR_DIR: &str = "VVCHANGER_CRISPASR";
+pub const ENV_SPEECH: &str = "VVCHANGER_SPEECH";
 
 /// Default whisper model for the listening side: it must handle any
 /// language (kotoba-whisper only knows Japanese).
@@ -126,46 +126,56 @@ pub enum TtsEngine {
     /// before the AquesTalk1 engine was removed say "aquestalk".
     #[serde(alias = "aquestalk")]
     Formant,
-    /// Irodori-TTS run by CrispASR (`irodori.rs`).
+    /// Irodori-TTS run by speech.cpp (`irodori.rs`).
     Irodori,
 }
 
-/// Irodori-TTS.
+/// Where an Irodori voice comes from.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum IrodoriVoice {
+    /// `instruct` alone chooses the voice.
+    #[default]
+    Description,
+    /// The voice of `reference`.
+    Reference,
+    /// The voice of `reference`, speaking as `instruct` says where it can.
+    Both,
+}
+
+/// Irodori-TTS v4.1, run by speech.cpp's `speech worker`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct IrodoriConfig {
-    /// CrispASR installation (`lib/libcrispasr.so`); falls back to the
-    /// `VVCHANGER_CRISPASR` environment variable.
-    pub crispasr_dir: Option<PathBuf>,
-    /// A name from `irodori::MODELS` (downloaded on first use) or a path
-    /// to a `.gguf` file (then `codec` is required).
+    /// speech.cpp's `speech` program; falls back to the `VVCHANGER_SPEECH`
+    /// environment variable, then to `speech` on PATH.
+    pub speech: Option<PathBuf>,
+    /// A name from `irodori::MODELS`, or any speech.cpp model name or
+    /// `.gguf` path. Fetched by speech.cpp on first use.
     pub model: String,
-    /// The DAC-VAE codec GGUF; by default the one published with the model.
-    pub codec: Option<PathBuf>,
-    /// VoiceDesign models: a description of the voice.
+    pub voice: IrodoriVoice,
+    /// A description of the voice and the way of speaking.
     pub instruct: String,
-    /// A WAV file (5-15 s) whose voice is imitated. Use only a voice you
+    /// A WAV file (5-120 s) whose voice is imitated. Use only a voice you
     /// have the right to use.
     pub reference: Option<PathBuf>,
     /// Speaking rate in moras per second (counted by Open JTalk), the same
     /// for every sentence; 0 = the length the model predicts, which varies
     /// from one sentence to the next.
     pub mora_rate: f32,
-    /// Flow-matching steps: fewer is faster and rougher (the model's
-    /// default is 40).
+    /// Sampling steps; 0 = the model's recommendation (see `irodori::MODELS`).
     pub steps: u32,
-    /// Random seed of the generated voice (1 or more): a fixed one gives
-    /// the same voice for the same text; another seed, another speaker.
+    /// Random seed: a fixed one gives the same audio for the same text;
+    /// another seed, another speaker when the voice is described.
     pub seed: u64,
     pub use_gpu: bool,
-    /// Vulkan's integer dot product kernels. Off: on a GTX 1650 they make
-    /// sentences of more than 8 tokens come out as silence.
-    pub gpu_int_dot: bool,
-    /// Run the DAC-VAE codec on the GPU too (CrispASR keeps it on the CPU
-    /// under Vulkan by default; the GPU is about 3x faster).
-    pub codec_gpu: bool,
-    /// ggml GPU backend ("vulkan", "cuda"); empty = automatic.
-    pub gpu_backend: String,
+    /// speech.cpp device (`speech devices`: "Vulkan0", "CPU"); empty =
+    /// speech.cpp's choice.
+    pub device: String,
+    /// Vulkan driver manifest(s) for the worker: "auto" = NVIDIA's when
+    /// installed (on Optimus laptops the NVIDIA GPU is not listed next to
+    /// the integrated one), "" = the loader's default, or a path.
+    pub vulkan_icd: String,
     /// CPU threads; 0 = automatic.
     pub threads: u16,
 }
@@ -173,20 +183,36 @@ pub struct IrodoriConfig {
 impl Default for IrodoriConfig {
     fn default() -> Self {
         Self {
-            crispasr_dir: None,
-            model: "600m-v3-voicedesign".into(),
-            codec: None,
+            speech: None,
+            model: "v4.1-mf".into(),
+            voice: IrodoriVoice::Description,
             instruct: "若い女性の声。明るく、はっきりと自然に話している。".into(),
             reference: None,
             mora_rate: 9.0,
-            steps: 16,
+            steps: 0,
             seed: 1,
             use_gpu: true,
-            gpu_int_dot: false,
-            codec_gpu: true,
-            gpu_backend: String::new(),
+            device: String::new(),
+            vulkan_icd: "auto".into(),
             threads: 0,
         }
+    }
+}
+
+impl IrodoriConfig {
+    /// Settings of the v3 models (run by CrispASR) in terms of v4.1: the
+    /// VoiceDesign model spoke from the description, the base model from
+    /// the reference.
+    fn migrate(&mut self) {
+        let voice = match self.model.as_str() {
+            "600m-v3-voicedesign" => IrodoriVoice::Description,
+            "500m-v3" if self.reference.is_some() => IrodoriVoice::Reference,
+            "500m-v3" => IrodoriVoice::Description,
+            _ => return,
+        };
+        self.voice = voice;
+        self.model = Self::default().model;
+        self.steps = 0;
     }
 }
 
@@ -453,7 +479,10 @@ impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         match std::fs::read_to_string(path) {
             Ok(text) => {
-                toml::from_str(&text).with_context(|| format!("failed to parse {}", path.display()))
+                let mut config: Self = toml::from_str(&text)
+                    .with_context(|| format!("failed to parse {}", path.display()))?;
+                config.irodori.migrate();
+                Ok(config)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e).with_context(|| format!("failed to read {}", path.display())),
@@ -528,14 +557,13 @@ impl Config {
         ))
     }
 
-    /// The CrispASR installation used for Irodori-TTS.
-    pub fn crispasr_dir(&self) -> Result<PathBuf> {
-        dir_or_env(
-            &self.irodori.crispasr_dir,
-            ENV_CRISPASR_DIR,
-            "CrispASR",
-            "irodori.crispasr_dir",
-        )
+    /// speech.cpp's program, which runs Irodori-TTS.
+    pub fn speech_program(&self) -> PathBuf {
+        self.irodori
+            .speech
+            .clone()
+            .or_else(|| std::env::var_os(ENV_SPEECH).filter(|v| !v.is_empty()).map(PathBuf::from))
+            .unwrap_or_else(|| PathBuf::from("speech"))
     }
 
     /// True when `text` should be discarded as a known whisper
@@ -669,6 +697,25 @@ mod tests {
             c.whisper_model_location(),
             (PathBuf::from("/models/custom.bin"), None)
         );
+    }
+
+    #[test]
+    fn irodori_v3_settings_migrated() {
+        let load = |irodori: &str| {
+            let dir = std::env::temp_dir().join(format!("vvc-migrate-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("config.toml");
+            std::fs::write(&path, format!("[irodori]\n{irodori}\n")).unwrap();
+            let c = Config::load(&path).unwrap();
+            std::fs::remove_dir_all(&dir).ok();
+            c.irodori
+        };
+        let c = load("model = \"600m-v3-voicedesign\"\nsteps = 16");
+        assert_eq!((c.model.as_str(), c.voice, c.steps), ("v4.1-mf", IrodoriVoice::Description, 0));
+        let c = load("model = \"500m-v3\"\nreference = \"/a.wav\"\ngpu_int_dot = false");
+        assert_eq!((c.model.as_str(), c.voice), ("v4.1-mf", IrodoriVoice::Reference));
+        let c = load("model = \"v4.1\"\nvoice = \"both\"");
+        assert_eq!((c.model.as_str(), c.voice), ("v4.1", IrodoriVoice::Both));
     }
 
     #[test]

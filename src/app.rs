@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 
 use crate::audio::{self, DeviceEntry, Event, Level, Meters, Session};
-use crate::config::Config;
+use crate::config::{Config, IrodoriVoice};
 use crate::config::TtsEngine;
 use crate::engines::Style;
 use crate::listen::{Listener, Subtitle};
@@ -268,7 +268,7 @@ pub const PARAMS: &[ParamSpec] = &[
         fmt: |v| formant::VOICES[v as usize].1.into(),
     },
     ParamSpec {
-        label: "Irodoriの声",
+        label: "Irodoriモデル",
         min: 0.0,
         max: (crate::irodori::MODELS.len() - 1) as f64,
         step: 1.0,
@@ -280,12 +280,33 @@ pub const PARAMS: &[ParamSpec] = &[
                 .unwrap_or(0) as f64
         },
         set: |c, v| c.irodori.model = crate::irodori::MODELS[v as usize].name.into(),
-        fmt: |v| {
-            if crate::irodori::MODELS[v as usize].voice_design {
-                "説明文(600M)".into()
-            } else {
-                "参照WAV(500M)".into()
+        fmt: |v| crate::irodori::MODELS[v as usize].label.into(),
+    },
+    ParamSpec {
+        label: "Irodoriの声",
+        min: 0.0,
+        max: 2.0,
+        step: 1.0,
+        default: 0.0,
+        get: |c| match c.irodori.voice {
+            IrodoriVoice::Description => 0.0,
+            IrodoriVoice::Reference => 1.0,
+            IrodoriVoice::Both => 2.0,
+        },
+        set: |c, v| {
+            c.irodori.voice = match v as u8 {
+                1 => IrodoriVoice::Reference,
+                2 => IrodoriVoice::Both,
+                _ => IrodoriVoice::Description,
             }
+        },
+        fmt: |v| {
+            match v as u8 {
+                1 => "参照WAV",
+                2 => "参照WAV+説明文",
+                _ => "説明文",
+            }
+            .into()
         },
     },
     ParamSpec {
@@ -316,13 +337,19 @@ pub const PARAMS: &[ParamSpec] = &[
     },
     ParamSpec {
         label: "Irodoriステップ",
-        min: 2.0,
+        min: 0.0,
         max: 40.0,
-        step: 2.0,
-        default: 16.0,
+        step: 1.0,
+        default: 0.0,
         get: |c| c.irodori.steps as f64,
         set: |c, v| c.irodori.steps = v as u32,
-        fmt: |v| format!("{v:.0}"),
+        fmt: |v| {
+            if v <= 0.0 {
+                "既定".into()
+            } else {
+                format!("{v:.0}")
+            }
+        },
     },
     ParamSpec {
         label: "翻訳して話す",
@@ -836,7 +863,7 @@ impl App {
         (spec.set)(&mut c, v.clamp(spec.min, spec.max));
         let reload = matches!(
             spec.label,
-            "合成エンジン" | "Irodoriの声" | "Irodori声の種"
+            "合成エンジン" | "Irodoriモデル" | "Irodoriの声"
         )
             && (spec.get)(&c) != current
             && c.tts_engine == TtsEngine::Irodori;

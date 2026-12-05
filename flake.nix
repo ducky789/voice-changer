@@ -43,19 +43,19 @@
       mkPackages = pkgs: rec {
         open-jtalk-dict = pkgs.callPackage ./nix/open-jtalk-dict.nix { };
         kokoro-en = pkgs.callPackage ./nix/kokoro.nix { };
-        # Irodori-TTS runtime, one per whisper acceleration.
-        crispasr = pkgs.callPackage ./nix/crispasr.nix { };
-        crispasr-cuda = pkgs.callPackage ./nix/crispasr.nix { acceleration = "cuda"; };
-        crispasr-vulkan = pkgs.callPackage ./nix/crispasr.nix { acceleration = "vulkan"; };
+        # Irodori-TTS runtime (a child process). It has no checked CUDA
+        # build; the NVIDIA driver runs its Vulkan build.
+        speech-cpp = pkgs.callPackage ./nix/speech-cpp.nix { };
+        speech-cpp-vulkan = pkgs.callPackage ./nix/speech-cpp.nix { acceleration = "vulkan"; };
         withRuntime =
-          vvchanger: llama-cpp: crispasr:
+          vvchanger: llama-cpp: speech-cpp:
           pkgs.callPackage ./nix/full.nix {
             inherit
               vvchanger
               open-jtalk-dict
               llama-cpp
               kokoro-en
-              crispasr
+              speech-cpp
               ;
           };
 
@@ -65,9 +65,9 @@
         vvchanger-vulkan-unwrapped = pkgs.callPackage ./nix/package.nix { acceleration = "vulkan"; };
 
         # The same with VOICEVOX CORE and llama.cpp: these are what you run.
-        vvchanger-full = withRuntime vvchanger pkgs.llama-cpp crispasr;
-        vvchanger-cuda = withRuntime vvchanger-cuda-unwrapped pkgs.llama-cpp-cuda crispasr-cuda;
-        vvchanger-vulkan = withRuntime vvchanger-vulkan-unwrapped pkgs.llama-cpp-vulkan crispasr-vulkan;
+        vvchanger-full = withRuntime vvchanger pkgs.llama-cpp speech-cpp;
+        vvchanger-cuda = withRuntime vvchanger-cuda-unwrapped pkgs.llama-cpp-cuda speech-cpp-vulkan;
+        vvchanger-vulkan = withRuntime vvchanger-vulkan-unwrapped pkgs.llama-cpp-vulkan speech-cpp-vulkan;
         default = vvchanger-full;
       };
     in

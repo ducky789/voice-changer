@@ -1,110 +1,47 @@
-//! Irodori-TTS (Aratako, MIT): a Japanese flow-matching TTS, run by
-//! CrispASR's ggml runtime. Its C ABI (`include/crispasr_session.h`) is
-//! loaded at runtime with `dlopen`, like VOICEVOX CORE and llama.cpp.
+//! Irodori-TTS v4.1 (Aratako, MIT): a Japanese flow-matching TTS, run by
+//! speech.cpp (MIT) as a child process: `speech worker` speaks JSON Lines
+//! on stdin and stdout (docs/worker.md, protocol 4).
 //!
-//! CrispASR brings its own ggml, renamed to `libcrispasr-ggml*` by
-//! nix/crispasr.nix so that it does not get mixed up with llama.cpp's.
+//! A separate process keeps speech.cpp's ggml apart from whisper.cpp's and
+//! llama.cpp's, and lets it see its own GPU driver (see `vulkan_icd`).
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::collections::VecDeque;
+use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, OnceLock};
+use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
-use anyhow::{Context, Result, anyhow, bail};
-use libloading::Library;
+use anyhow::{Context, Result, bail};
+use serde_json::{Value, json};
 
-use crate::config::{Config, IrodoriConfig};
+use crate::config::{Config, IrodoriConfig, IrodoriVoice};
 
-type Session = c_void;
-
-/// `crispasr_open_params_v1` (abi_version 2) from crispasr_c_api.cpp.
-#[repr(C)]
-struct OpenParams {
-    abi_version: c_int,
-    n_threads: c_int,
-    use_gpu: c_int,
-    verbosity: c_int,
-    flash_attn: c_int,
-    n_gpu_layers: c_int,
-    reserved: [c_int; 6],
-}
-
-struct Api {
-    open: unsafe extern "C" fn(*const c_char, *const c_char, *const OpenParams) -> *mut Session,
-    close: unsafe extern "C" fn(*mut Session),
-    set_codec_path: unsafe extern "C" fn(*mut Session, *const c_char) -> c_int,
-    set_instruct: unsafe extern "C" fn(*mut Session, *const c_char) -> c_int,
-    set_voice_samples: unsafe extern "C" fn(*mut Session, *const f32, i32, i32, *const c_char) -> c_int,
-    set_tts_steps: unsafe extern "C" fn(*mut Session, c_int) -> c_int,
-    set_tts_seed: unsafe extern "C" fn(*mut Session, u64) -> c_int,
-    synthesize: unsafe extern "C" fn(*mut Session, *const c_char, *mut c_int) -> *mut f32,
-    output_sample_rate: unsafe extern "C" fn(*mut Session) -> c_int,
-    last_synth_error: unsafe extern "C" fn(*mut Session) -> *const c_char,
-    pcm_free: unsafe extern "C" fn(*mut f32),
-    set_gpu_backend: unsafe extern "C" fn(*const c_char),
-    // Must outlive the function pointers above.
-    _lib: Library,
-}
-
-macro_rules! sym {
-    ($lib:expr, $name:literal) => {
-        // SAFETY: the signature matches crispasr_session.h.
-        *unsafe { $lib.get(concat!($name, "\0").as_bytes()) }
-            .with_context(|| format!("symbol {} not found in libcrispasr", $name))?
-    };
-}
-
-impl Api {
-    fn load(path: &Path) -> Result<Self> {
-        // SAFETY: loading a shared library runs its initializers; we trust
-        // the configured CrispASR installation.
-        let lib = unsafe { Library::new(path) }
-            .with_context(|| format!("cannot load {}", path.display()))?;
-        Ok(Self {
-            open: sym!(lib, "crispasr_session_open_with_params"),
-            close: sym!(lib, "crispasr_session_close"),
-            set_codec_path: sym!(lib, "crispasr_session_set_codec_path"),
-            set_instruct: sym!(lib, "crispasr_session_set_instruct"),
-            set_voice_samples: sym!(lib, "crispasr_session_set_voice_samples"),
-            set_tts_steps: sym!(lib, "crispasr_session_set_tts_steps"),
-            set_tts_seed: sym!(lib, "crispasr_session_set_tts_seed"),
-            synthesize: sym!(lib, "crispasr_session_synthesize"),
-            output_sample_rate: sym!(lib, "crispasr_session_output_sample_rate"),
-            last_synth_error: sym!(lib, "crispasr_session_last_synth_error"),
-            pcm_free: sym!(lib, "crispasr_pcm_free"),
-            set_gpu_backend: sym!(lib, "crispasr_set_gpu_backend"),
-            _lib: lib,
-        })
-    }
-}
-
-/// A downloadable Irodori model: (name, model GGUF, codec GGUF, Hugging
-/// Face repository). Each model has its own DAC-VAE codec file.
+/// A model vvc offers by name.
 pub struct ModelInfo {
     pub name: &'static str,
     pub label: &'static str,
-    model: &'static str,
-    codec: &'static str,
-    repo: &'static str,
-    /// Takes a voice description (`instruct`).
-    pub voice_design: bool,
+    /// speech.cpp's name for it (fetched on first use).
+    spec: &'static str,
+    /// Steps when `irodori.steps` is 0; None = the model's own.
+    steps: Option<u32>,
 }
 
+/// Q5_K: the lowest reading errors of the types in speech.cpp's table
+/// (docs/models/irodori-tts.md), in 0.95 GB.
 pub const MODELS: &[ModelInfo] = &[
     ModelInfo {
-        name: "600m-v3-voicedesign",
-        label: "600M VoiceDesign",
-        model: "irodori-tts-600m-v3-voicedesign-q4_k.gguf",
-        codec: "dacvae-ja-32dim-f16.gguf",
-        repo: "cstr/irodori-tts-voicedesign-GGUF",
-        voice_design: true,
+        name: "v4.1-mf",
+        label: "v4.1 MF(速い)",
+        spec: "irodori-tts-mf:q5_k",
+        steps: None,
     },
     ModelInfo {
-        name: "500m-v3",
-        label: "500M",
-        model: "irodori-tts-500m-v3-q4_k.gguf",
-        codec: "dacvae-ja-32dim-f16.gguf",
-        repo: "cstr/irodori-tts-GGUF",
-        voice_design: false,
+        name: "v4.1",
+        label: "v4.1(丁寧)",
+        spec: "irodori-tts:q5_k",
+        // 40 by default; 16 reads as accurately in less than half the time.
+        steps: Some(16),
     },
 ];
 
@@ -112,208 +49,13 @@ pub fn model_info(name: &str) -> Option<&'static ModelInfo> {
     MODELS.iter().find(|m| m.name == name)
 }
 
-/// Model and codec files of `cfg.model`, downloading them when the model
-/// is given by name and not cached yet. A `.gguf` path needs `cfg.codec`.
-fn model_files(cfg: &IrodoriConfig, progress: &dyn Fn(String)) -> Result<(PathBuf, PathBuf)> {
-    if cfg.model.ends_with(".gguf") {
-        let codec = cfg
-            .codec
-            .clone()
-            .ok_or_else(|| anyhow!("irodori.codec must be set when irodori.model is a path"))?;
-        return Ok((PathBuf::from(&cfg.model), codec));
-    }
-    let info = model_info(&cfg.model).ok_or_else(|| {
-        let names: Vec<_> = MODELS.iter().map(|m| m.name).collect();
-        anyhow!(
-            "unknown Irodori model {:?} (known: {}, or a .gguf path)",
-            cfg.model,
-            names.join(", ")
-        )
-    })?;
-    let dir = crate::config::models_dir().join(format!("irodori-{}", info.name));
-    let fetch = |file: &str| -> Result<PathBuf> {
-        let path = dir.join(file);
-        if !path.exists() {
-            let url = format!("https://huggingface.co/{}/resolve/main/{file}", info.repo);
-            crate::engines::download(&url, &path, progress)
-                .with_context(|| format!("failed to download {url}"))?;
-        }
-        Ok(path)
-    };
-    let model = fetch(info.model)?;
-    let codec = match &cfg.codec {
-        Some(c) => c.clone(),
-        None => fetch(info.codec)?,
-    };
-    Ok((model, codec))
+/// speech.cpp's model name or path for `cfg.model`.
+fn model_spec(cfg: &IrodoriConfig) -> &str {
+    model_info(&cfg.model).map_or(cfg.model.as_str(), |m| m.spec)
 }
 
-fn cstring(p: &Path) -> Result<CString> {
-    CString::new(p.as_os_str().as_encoded_bytes())
-        .map_err(|_| anyhow!("NUL in path {}", p.display()))
-}
-
-pub struct Irodori {
-    api: &'static Api,
-    session: *mut Session,
-    sample_rate: u32,
-    model_name: String,
-    /// The session is not documented as thread safe.
-    lock: Mutex<()>,
-}
-
-// SAFETY: `session` is only used while holding `lock`.
-unsafe impl Send for Irodori {}
-unsafe impl Sync for Irodori {}
-
-impl Drop for Irodori {
-    fn drop(&mut self) {
-        // SAFETY: opened in `open`, closed once.
-        unsafe { (self.api.close)(self.session) };
-    }
-}
-
-impl Irodori {
-    fn open(api: &'static Api, cfg: &IrodoriConfig, progress: &dyn Fn(String)) -> Result<Self> {
-        let reference = reference(cfg)?;
-        let (model, codec) = model_files(cfg, progress)?;
-        progress(format!("Irodori-TTS を読み込んでいます: {}", model.display()));
-        let threads = match cfg.threads {
-            0 => std::thread::available_parallelism().map_or(4, |n| n.get().min(8)) as c_int,
-            n => n as c_int,
-        };
-        let params = OpenParams {
-            abi_version: 2,
-            n_threads: threads,
-            use_gpu: cfg.use_gpu as c_int,
-            // VVCHANGER_DEBUG_IRODORI=1 or 2: CrispASR's own log on stderr.
-            verbosity: std::env::var("VVCHANGER_DEBUG_IRODORI")
-                .ok()
-                .and_then(|v| v.parse().ok())
-                .unwrap_or(0),
-            flash_attn: 1,
-            n_gpu_layers: -1,
-            reserved: [0; 6],
-        };
-        let model_c = cstring(&model)?;
-        let codec_c = cstring(&codec)?;
-        let backend = CString::new("irodori-tts")?;
-        // SAFETY: valid NUL-terminated strings and params for each call;
-        // the session is checked for NULL before use.
-        unsafe {
-            if !cfg.gpu_backend.is_empty() {
-                let b = CString::new(cfg.gpu_backend.as_str())?;
-                (api.set_gpu_backend)(b.as_ptr());
-            }
-            let session = {
-                let _gpu = crate::engines::GPU_INIT.lock().unwrap();
-                // Read by CrispASR's ggml when it sets up the GPU:
-                // - Vulkan's integer dot product kernels (Q4_K weights x
-                //   activations quantized to Q8_1) turn the DiT output
-                //   into NaN (silence) on a GTX 1650 once the text has
-                //   more than 8 tokens.
-                // - The codec runs on the CPU under Vulkan by default (a
-                //   precaution); on the GPU it is 3x faster and verified
-                //   correct here.
-                let vars = [
-                    ("GGML_VK_DISABLE_INTEGER_DOT_PRODUCT", !cfg.gpu_int_dot),
-                    ("CRISPASR_IRODORI_CODEC_GPU", cfg.codec_gpu),
-                ];
-                for (k, on) in vars {
-                    if on && std::env::var_os(k).is_none() {
-                        std::env::set_var(k, "1");
-                    }
-                }
-                let s = (api.open)(model_c.as_ptr(), backend.as_ptr(), &params);
-                for (k, on) in vars {
-                    if on {
-                        std::env::remove_var(k);
-                    }
-                }
-                s
-            };
-            if session.is_null() {
-                bail!("failed to load the Irodori model {}", model.display());
-            }
-            // Close the session if a later step fails.
-            let mut this = Self {
-                sample_rate: 0,
-                model_name: model
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
-                lock: Mutex::new(()),
-                session,
-                api,
-            };
-            if (this.api.set_codec_path)(session, codec_c.as_ptr()) != 0 {
-                bail!("failed to load the codec {}", codec.display());
-            }
-            // The base model has no caption encoder; a .gguf path may be
-            // either, and the library ignores what it cannot use.
-            let voice_design = model_info(&cfg.model).is_none_or(|m| m.voice_design);
-            if voice_design && !cfg.instruct.trim().is_empty() {
-                let text = CString::new(cfg.instruct.trim())?;
-                (this.api.set_instruct)(session, text.as_ptr());
-            }
-            if let Some(reference) = reference {
-                let pcm = reference_samples(reference)?;
-                let n = i32::try_from(pcm.0.len())?;
-                if (this.api.set_voice_samples)(session, pcm.0.as_ptr(), n, pcm.1 as i32, std::ptr::null()) != 0 {
-                    bail!(
-                        "failed to use {} as the reference voice (it must be a WAV file, and the codec \
-                         must contain the DAC-VAE encoder; run with VVCHANGER_DEBUG_IRODORI=1 for details)",
-                        reference.display()
-                    );
-                }
-            }
-            (this.api.set_tts_steps)(session, cfg.steps.max(1) as c_int);
-            // A fixed seed keeps the voice the same from one sentence to
-            // the next (without a reference the model invents a speaker).
-            (this.api.set_tts_seed)(session, cfg.seed);
-            let rate = (this.api.output_sample_rate)(session);
-            this.sample_rate = if rate > 0 { rate as u32 } else { 48000 };
-            Ok(this)
-        }
-    }
-
-    /// Synthesizes `text` and returns mono samples and their sample rate.
-    /// `frames`: the output length in codec frames (40 ms each); None lets
-    /// the model's duration predictor choose.
-    pub fn synthesize(&self, text: &str, frames: Option<u32>) -> Result<(Vec<f32>, u32)> {
-        let text = CString::new(text)?;
-        let _guard = self.lock.lock().unwrap();
-        let mut n: c_int = 0;
-        // SAFETY: the session is valid; the PCM is copied and freed. The
-        // variable is read by CrispASR during this call only (the lock
-        // keeps calls apart).
-        unsafe {
-            if let Some(f) = frames {
-                std::env::set_var(T_LATENT_VAR, f.to_string());
-            }
-            let pcm = (self.api.synthesize)(self.session, text.as_ptr(), &mut n);
-            if frames.is_some() {
-                std::env::remove_var(T_LATENT_VAR);
-            }
-            if pcm.is_null() {
-                let err = (self.api.last_synth_error)(self.session);
-                let msg = if err.is_null() {
-                    String::new()
-                } else {
-                    CStr::from_ptr(err).to_string_lossy().into_owned()
-                };
-                bail!("Irodori-TTS synthesis failed: {msg}");
-            }
-            let samples = std::slice::from_raw_parts(pcm, n.max(0) as usize).to_vec();
-            (self.api.pcm_free)(pcm);
-            Ok((samples, self.sample_rate))
-        }
-    }
-
-    pub fn label(&self) -> String {
-        format!("Irodori-TTS ({})", self.model_name)
-    }
-}
+/// The name a reference voice is added under.
+const VOICE_NAME: &str = "me";
 
 /// Silence in a reference voice: long pauses carry only background noise,
 /// which the model imitates along with the voice.
@@ -332,30 +74,379 @@ const OUTPUT_SILENCE: crate::dsp::Squeeze = crate::dsp::Squeeze {
     tail: 0.15,
 };
 
-/// The reference WAV as mono samples, with its silent stretches cut.
-fn reference_samples(path: &Path) -> Result<(Vec<f32>, u32)> {
-    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-    let (pcm, rate) =
-        crate::dsp::decode_wav_mono(&bytes).with_context(|| format!("reading {}", path.display()))?;
-    Ok((crate::dsp::squeeze_silence(&pcm, rate, &REFERENCE_SILENCE), rate))
-}
-
-/// Read by CrispASR on each synthesis: the output length in codec frames,
-/// instead of the duration predictor's.
-const T_LATENT_VAR: &str = "CRISPASR_IRODORI_T_LATENT";
-/// One codec frame: 1920 samples at 48 kHz.
-const FRAME_SECONDS: f32 = 0.04;
 /// Length of a pause between accent phrases (a comma).
 const PAUSE_SECONDS: f32 = 0.25;
-/// Silence the model puts around a sentence (its own predictions carry
-/// about 0.8 s).
+/// Silence the model puts around a sentence.
 const EDGE_SECONDS: f32 = 0.6;
+/// speech.cpp's range of `seconds`.
+const SECONDS_RANGE: (f32, f32) = (0.5, 30.0);
+
+/// Vulkan driver manifests of NVIDIA's driver, by distribution.
+const NVIDIA_ICDS: &[&str] = &[
+    "/run/opengl-driver/share/vulkan/icd.d/nvidia_icd.json",
+    "/usr/share/vulkan/icd.d/nvidia_icd.json",
+    "/etc/vulkan/icd.d/nvidia_icd.json",
+];
+
+/// Lines of the worker's log kept for error messages.
+const LOG_LINES: usize = 20;
+
+/// What a running worker was started with: a change restarts it.
+#[derive(Debug, Clone, PartialEq)]
+struct WorkerKey {
+    program: PathBuf,
+    spec: String,
+    /// The reference file, with its size and time to notice a new one.
+    reference: Option<(PathBuf, u64, std::time::SystemTime)>,
+    use_gpu: bool,
+    device: String,
+    vulkan_icd: String,
+    threads: u16,
+}
+
+impl WorkerKey {
+    fn new(cfg: &Config) -> Self {
+        let i = &cfg.irodori;
+        let reference = i.reference.as_ref().and_then(|p| {
+            let m = std::fs::metadata(p).ok()?;
+            Some((p.clone(), m.len(), m.modified().ok()?))
+        });
+        Self {
+            program: cfg.speech_program(),
+            spec: model_spec(i).to_string(),
+            reference,
+            use_gpu: i.use_gpu,
+            device: i.device.clone(),
+            vulkan_icd: i.vulkan_icd.clone(),
+            threads: i.threads,
+        }
+    }
+}
+
+/// The worker's pipes.
+struct Pipes {
+    child: Child,
+    stdin: ChildStdin,
+    stdout: BufReader<ChildStdout>,
+    next_id: u64,
+}
+
+impl Drop for Pipes {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+pub struct Irodori {
+    key: WorkerKey,
+    pipes: Mutex<Pipes>,
+    /// The last lines of the worker's stderr.
+    log: Arc<Mutex<VecDeque<String>>>,
+    sample_rate: u32,
+    /// Whether a reference voice was added.
+    has_voice: bool,
+    /// Set when the worker stopped answering: the next call restarts it.
+    dead: AtomicBool,
+}
+
+impl Irodori {
+    fn start(key: WorkerKey, progress: &dyn Fn(String)) -> Result<Self> {
+        let program = &key.program;
+        progress(format!("Irodori-TTS のモデルを準備しています(初回はダウンロード): {}", key.spec));
+        run(command(program, &key).args(["pull", &key.spec]))
+            .context("fetching the Irodori-TTS model")?;
+        let voice = match &key.reference {
+            Some((path, ..)) => Some(voice_file(program, &key, path, progress)?),
+            None => None,
+        };
+
+        let mut cmd = command(program, &key);
+        cmd.args(["worker", &key.spec]);
+        if let Some(v) = &voice {
+            cmd.arg("--add-voice").arg(format!("{VOICE_NAME}={}", v.display()));
+        }
+        if !key.use_gpu {
+            cmd.args(["--device", "CPU"]);
+        } else if !key.device.is_empty() {
+            cmd.args(["--device", &key.device]);
+        }
+        if key.threads > 0 {
+            cmd.args(["--threads", &key.threads.to_string()]);
+        }
+        let mut child = cmd
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .with_context(|| format!("failed to run {}", program.display()))?;
+        let log = Arc::new(Mutex::new(VecDeque::new()));
+        let stderr = child.stderr.take().expect("piped");
+        let sink = log.clone();
+        let echo = std::env::var_os("VVCHANGER_DEBUG_IRODORI").is_some();
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if echo {
+                    eprintln!("[speech] {line}");
+                }
+                let mut l = sink.lock().unwrap();
+                if l.len() >= LOG_LINES {
+                    l.pop_front();
+                }
+                l.push_back(line);
+            }
+        });
+        let mut pipes = Pipes {
+            stdin: child.stdin.take().expect("piped"),
+            stdout: BufReader::new(child.stdout.take().expect("piped")),
+            child,
+            next_id: 0,
+        };
+        let ready = read_message(&mut pipes.stdout).map_err(|e| with_log(e, &log))?;
+        match ready["type"].as_str() {
+            Some("ready") => {}
+            Some("fatal") => bail!("speech worker: {}", error_text(&ready["error"])),
+            _ => bail!("speech worker: unexpected first message {ready}"),
+        }
+        let sample_rate = ready["model"]["sample_rate"].as_u64().unwrap_or(48000) as u32;
+        Ok(Self {
+            has_voice: voice.is_some(),
+            key,
+            pipes: Mutex::new(pipes),
+            log,
+            sample_rate,
+            dead: AtomicBool::new(false),
+        })
+    }
+
+    /// Speaks one sentence; returns mono samples and their rate.
+    pub fn speak(
+        &self,
+        cfg: &IrodoriConfig,
+        text: &str,
+        seconds: Option<f32>,
+    ) -> Result<(Vec<f32>, u32)> {
+        let result = self.request(cfg, text, seconds);
+        if let Err(e) = &result
+            && e.downcast_ref::<WorkerGone>().is_some()
+        {
+            self.dead.store(true, Ordering::SeqCst);
+        }
+        result.map(|pcm| (pcm, self.sample_rate))
+    }
+
+    fn request(&self, cfg: &IrodoriConfig, text: &str, seconds: Option<f32>) -> Result<Vec<f32>> {
+        let mut req = json!({
+            "type": "synthesize",
+            "text": text,
+            "voice": self.voice(cfg)?,
+            "seed": cfg.seed,
+        });
+        let instruct = cfg.instruct.trim();
+        if cfg.voice != IrodoriVoice::Reference && !instruct.is_empty() {
+            req["instructions"] = json!(instruct);
+        }
+        let steps = match cfg.steps {
+            0 => model_info(&cfg.model).and_then(|m| m.steps),
+            n => Some(n),
+        };
+        if let Some(n) = steps {
+            req["steps"] = json!(n);
+        }
+        if let Some(s) = seconds {
+            req["seconds"] = json!(s);
+        }
+        let gone = |e: anyhow::Error| with_log(e.context(WorkerGone), &self.log);
+        let mut p = self.pipes.lock().unwrap();
+        p.next_id += 1;
+        let id = p.next_id.to_string();
+        req["id"] = json!(id);
+        writeln!(p.stdin, "{req}")
+            .and_then(|()| p.stdin.flush())
+            .map_err(|e| gone(e.into()))?;
+        let mut pcm = Vec::new();
+        loop {
+            let msg = read_message(&mut p.stdout).map_err(gone)?;
+            if msg["id"].as_str() != Some(id.as_str()) {
+                // An error about a line it could not tie to a request.
+                if msg["type"] == "error" {
+                    bail!("speech worker: {}", error_text(&msg["error"]));
+                }
+                continue;
+            }
+            match msg["type"].as_str() {
+                Some("chunk") => {
+                    let data = decode_base64(msg["pcm"].as_str().unwrap_or_default())?;
+                    pcm.extend(
+                        data.as_chunks::<2>()
+                            .0
+                            .iter()
+                            .map(|&b| i16::from_le_bytes(b) as f32 / 32768.0),
+                    );
+                }
+                Some("end") => return Ok(pcm),
+                Some("error") => bail!("Irodori-TTS: {}", error_text(&msg["error"])),
+                Some("cancelled") => bail!("Irodori-TTS: cancelled"),
+                _ => {}
+            }
+        }
+    }
+
+    /// The request's `voice`: the added reference, or `none`.
+    fn voice(&self, cfg: &IrodoriConfig) -> Result<&'static str> {
+        if cfg.voice == IrodoriVoice::Description {
+            return Ok("none");
+        }
+        if !self.has_voice {
+            match &cfg.reference {
+                Some(p) => bail!("the reference voice {} does not exist", p.display()),
+                None => bail!("no reference voice: set irodori.reference to a WAV file"),
+            }
+        }
+        Ok(VOICE_NAME)
+    }
+
+    pub fn label(&self) -> String {
+        format!("Irodori-TTS ({})", self.key.spec)
+    }
+}
+
+/// The worker exited or its pipes broke.
+#[derive(Debug)]
+struct WorkerGone;
+
+impl std::fmt::Display for WorkerGone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the speech worker stopped")
+    }
+}
+
+/// Adds the worker's last log lines to `e`.
+fn with_log(e: anyhow::Error, log: &Mutex<VecDeque<String>>) -> anyhow::Error {
+    let lines: Vec<String> = log.lock().unwrap().iter().cloned().collect();
+    if lines.is_empty() {
+        e
+    } else {
+        e.context(format!("speech's log:\n{}", lines.join("\n")))
+    }
+}
+
+fn read_message(r: &mut impl BufRead) -> Result<Value> {
+    let mut line = String::new();
+    if r.read_line(&mut line)? == 0 {
+        bail!("the speech worker exited");
+    }
+    serde_json::from_str(&line).with_context(|| format!("not a JSON line from the worker: {line:?}"))
+}
+
+fn error_text(e: &Value) -> String {
+    let msg = e["message"].as_str().unwrap_or("unknown error");
+    match e["code"].as_str() {
+        Some(code) => format!("{msg} ({code})"),
+        None => msg.to_string(),
+    }
+}
+
+/// `speech` with the environment the settings ask for.
+fn command(program: &Path, key: &WorkerKey) -> Command {
+    let mut cmd = Command::new(program);
+    if key.use_gpu
+        && let Some(icd) = vulkan_icd(&key.vulkan_icd)
+    {
+        // VK_ICD_FILENAMES for older loaders.
+        cmd.env("VK_DRIVER_FILES", &icd).env("VK_ICD_FILENAMES", &icd);
+    }
+    cmd
+}
+
+/// The Vulkan driver manifest to give the worker, if any.
+fn vulkan_icd(setting: &str) -> Option<String> {
+    match setting {
+        "" => None,
+        "auto" => NVIDIA_ICDS
+            .iter()
+            .find(|p| Path::new(p).is_file())
+            .map(|p| p.to_string()),
+        path => Some(path.to_string()),
+    }
+}
+
+/// Runs a short `speech` command, failing with its output.
+fn run(cmd: &mut Command) -> Result<()> {
+    let out = cmd.output().context("failed to run speech")?;
+    if !out.status.success() {
+        let text = String::from_utf8_lossy(&out.stderr);
+        bail!("{}", text.trim());
+    }
+    Ok(())
+}
+
+/// The voice file of the reference at `path`, made once per recording:
+/// its silent stretches cut, then encoded by `speech voice`.
+fn voice_file(
+    program: &Path,
+    key: &WorkerKey,
+    path: &Path,
+    progress: &dyn Fn(String),
+) -> Result<PathBuf> {
+    let bytes = std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+    // FNV-1a: stable across builds, unlike `DefaultHasher`.
+    let hash = bytes.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| {
+        (h ^ b as u64).wrapping_mul(0x100_0000_01b3)
+    });
+    let dir = crate::config::models_dir().join("irodori-voices");
+    let out = dir.join(format!("{hash:016x}.voice.gguf"));
+    if out.is_file() {
+        return Ok(out);
+    }
+    progress(format!("参照音声を声ファイルにしています: {}", path.display()));
+    let (pcm, rate) = crate::dsp::decode_wav_mono(&bytes)
+        .with_context(|| format!("reading {}", path.display()))?;
+    let pcm = crate::dsp::squeeze_silence(&pcm, rate, &REFERENCE_SILENCE);
+    std::fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    let wav = dir.join(format!("{hash:016x}.part.wav"));
+    let part = dir.join(format!("{hash:016x}.part.voice.gguf"));
+    std::fs::write(&wav, crate::dsp::encode_wav_i16(&pcm, rate)?)?;
+    let result = run(command(program, key)
+        .arg("voice")
+        .arg(&key.spec)
+        .arg(&wav)
+        .arg(&part));
+    let _ = std::fs::remove_file(&wav);
+    result.with_context(|| format!("making a voice file of {}", path.display()))?;
+    std::fs::rename(&part, &out)?;
+    Ok(out)
+}
+
+/// Decodes standard base64 (with or without padding).
+fn decode_base64(s: &str) -> Result<Vec<u8>> {
+    let value = |c: u8| -> Result<u32> {
+        Ok(match c {
+            b'A'..=b'Z' => c - b'A',
+            b'a'..=b'z' => c - b'a' + 26,
+            b'0'..=b'9' => c - b'0' + 52,
+            b'+' => 62,
+            b'/' => 63,
+            _ => bail!("invalid base64 from the worker"),
+        } as u32)
+    };
+    let bytes = s.trim_end_matches('=').as_bytes();
+    let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+    for group in bytes.chunks(4) {
+        let mut n = 0u32;
+        for (i, &c) in group.iter().enumerate() {
+            n |= value(c)? << (18 - 6 * i);
+        }
+        out.extend_from_slice(&n.to_be_bytes()[1..group.len()]);
+    }
+    Ok(out)
+}
 
 /// Output length for `text` at `cfg.irodori.mora_rate`, from the moras and
 /// pauses Open JTalk finds (estimated from the characters without it);
 /// None when the rate is off (the model then predicts the length, which
 /// for a short sentence can leave room for invented speech).
-fn fixed_frames(cfg: &Config, text: &str) -> Option<u32> {
+fn fixed_seconds(cfg: &Config, text: &str) -> Option<f32> {
     let rate = cfg.irodori.mora_rate;
     if rate <= 0.0 {
         return None;
@@ -367,7 +458,7 @@ fn fixed_frames(cfg: &Config, text: &str) -> Option<u32> {
         return None;
     }
     let seconds = moras as f32 / rate + pauses as f32 * PAUSE_SECONDS + EDGE_SECONDS;
-    Some((seconds / FRAME_SECONDS).round() as u32)
+    Some(seconds.clamp(SECONDS_RANGE.0, SECONDS_RANGE.1))
 }
 
 /// Rough moras and pauses of `text` from its characters: a kana is one
@@ -391,7 +482,7 @@ fn estimate_moras(text: &str) -> (usize, usize) {
 }
 
 /// Moras and pauses in Open JTalk's accent phrases.
-fn count_moras(phrases: &serde_json::Value) -> (usize, usize) {
+fn count_moras(phrases: &Value) -> (usize, usize) {
     let phrases = phrases.as_array().map_or(&[][..], |a| a.as_slice());
     let moras = phrases
         .iter()
@@ -401,42 +492,25 @@ fn count_moras(phrases: &serde_json::Value) -> (usize, usize) {
     (moras, pauses)
 }
 
-/// The loaded model and the settings it was opened with: changing a
-/// setting that is applied at load time reopens it.
-static IRODORI: Mutex<Option<(IrodoriConfig, std::sync::Arc<Irodori>)>> = Mutex::new(None);
-/// The library is loaded once and never unloaded (ggml's GPU backends
-/// keep global state). A failed load is cached: restart to retry.
-static API: OnceLock<std::result::Result<Api, String>> = OnceLock::new();
+/// The running worker.
+static IRODORI: Mutex<Option<Arc<Irodori>>> = Mutex::new(None);
 
-fn api(cfg: &Config) -> Result<&'static Api> {
-    API.get_or_init(|| {
-        cfg.crispasr_dir()
-            .and_then(|dir| Api::load(&dir.join("lib").join("libcrispasr.so")))
-            .map_err(|e| format!("{e:#}"))
-    })
-    .as_ref()
-    .map_err(|e| anyhow!("CrispASR: {e}"))
-}
-
-/// Returns the Irodori instance for the current settings, loading it (and
-/// downloading the model) on first use.
-pub fn irodori(cfg: &Config, progress: &dyn Fn(String)) -> Result<std::sync::Arc<Irodori>> {
+/// Returns the worker for the current settings, starting it (and fetching
+/// the model) on first use or after a setting it was started with changed.
+/// The voice, description, seed, steps and rate apply per request.
+pub fn irodori(cfg: &Config, progress: &dyn Fn(String)) -> Result<Arc<Irodori>> {
     let mut slot = IRODORI.lock().unwrap();
-    // The speaking rate is applied per sentence, not at load time.
-    let wanted = IrodoriConfig {
-        mora_rate: 0.0,
-        ..cfg.irodori.clone()
-    };
-    if let Some((c, i)) = slot.as_ref()
-        && *c == wanted
+    let key = WorkerKey::new(cfg);
+    if let Some(i) = slot.as_ref()
+        && i.key == key
+        && !i.dead.load(Ordering::SeqCst)
     {
         return Ok(i.clone());
     }
-    let api = api(cfg)?;
-    // Free the old model (GPU memory) before loading the new one.
+    // Stop the old worker (GPU memory) before starting the new one.
     *slot = None;
-    let i = std::sync::Arc::new(Irodori::open(api, &cfg.irodori, progress)?);
-    *slot = Some((wanted, i.clone()));
+    let i = Arc::new(Irodori::start(key, progress)?);
+    *slot = Some(i.clone());
     Ok(i)
 }
 
@@ -444,7 +518,7 @@ pub fn irodori(cfg: &Config, progress: &dyn Fn(String)) -> Result<std::sync::Arc
 /// `sample_rate`.
 pub fn synthesize(cfg: &Config, text: &str, sample_rate: u32) -> Result<Vec<f32>> {
     let i = irodori(cfg, &|_| {})?;
-    let (samples, rate) = i.synthesize(text, fixed_frames(cfg, text))?;
+    let (samples, rate) = i.speak(&cfg.irodori, text, fixed_seconds(cfg, text))?;
     let samples = crate::dsp::squeeze_silence(&samples, rate, &OUTPUT_SILENCE);
     let gain = cfg.voice.volume_scale as f32;
     let mut out = crate::dsp::resample(&samples, rate, sample_rate);
@@ -494,33 +568,15 @@ fn sentences(text: &str) -> Vec<String> {
     out
 }
 
-/// The reference voice to imitate, checked before the model is
-/// downloaded or loaded. A VoiceDesign model takes its voice from
-/// `instruct` and ignores the reference: its published codec has no
-/// encoder, so cloning would fail. A custom `codec` is left to CrispASR.
-fn reference(cfg: &IrodoriConfig) -> Result<Option<&Path>> {
-    let Some(reference) = cfg.reference.as_deref() else {
-        return Ok(None);
-    };
-    if cfg.codec.is_none() && model_info(&cfg.model).is_some_and(|m| m.voice_design) {
-        return Ok(None);
-    }
-    if !reference.is_file() {
-        bail!("the reference voice {} does not exist", reference.display());
-    }
-    Ok(Some(reference))
-}
-
 /// Display label of the configured voice.
 pub fn voice_label(cfg: &IrodoriConfig) -> String {
-    let model = model_info(&cfg.model).map_or("custom", |m| m.label);
-    if model_info(&cfg.model).is_some_and(|m| m.voice_design) {
-        format!("Irodori {model} (説明文)")
-    } else if reference(cfg).is_ok_and(|r| r.is_some()) {
-        format!("Irodori {model} (参照音声)")
-    } else {
-        format!("Irodori {model}")
-    }
+    let model = model_info(&cfg.model).map_or(cfg.model.as_str(), |m| m.label);
+    let voice = match cfg.voice {
+        IrodoriVoice::Description => "説明文",
+        IrodoriVoice::Reference => "参照音声",
+        IrodoriVoice::Both => "参照音声+説明文",
+    };
+    format!("Irodori {model} ({voice})")
 }
 
 #[cfg(test)]
@@ -528,22 +584,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn reference_ignored_by_voice_design() {
-        let wav = std::env::temp_dir().join("vvc-irodori-ref-test.wav");
-        std::fs::write(&wav, b"").unwrap();
-        let mut cfg = IrodoriConfig {
-            model: "600m-v3-voicedesign".into(),
-            reference: Some(wav.clone()),
-            ..Default::default()
-        };
-        assert_eq!(reference(&cfg).unwrap(), None);
-        cfg.model = "500m-v3".into();
-        assert_eq!(reference(&cfg).unwrap(), Some(wav.as_path()));
-        cfg.reference = Some(wav.with_extension("missing"));
-        assert!(reference(&cfg).is_err());
-        cfg.reference = None;
-        assert_eq!(reference(&cfg).unwrap(), None);
-        std::fs::remove_file(wav).ok();
+    fn base64_decoded() {
+        assert_eq!(decode_base64("").unwrap(), b"");
+        assert_eq!(decode_base64("YQ==").unwrap(), b"a");
+        assert_eq!(decode_base64("YWI=").unwrap(), b"ab");
+        assert_eq!(decode_base64("YWJj").unwrap(), b"abc");
+        assert_eq!(decode_base64("AAD/fw==").unwrap(), [0, 0, 0xff, 0x7f]);
+        assert!(decode_base64("a*").is_err());
+    }
+
+    #[test]
+    fn worker_messages() {
+        let mut r = std::io::Cursor::new(b"{\"type\":\"ready\"}\n".to_vec());
+        assert_eq!(read_message(&mut r).unwrap()["type"], "ready");
+        assert!(read_message(&mut r).is_err());
+        let e = json!({"code": "out_of_range", "message": "too long"});
+        assert_eq!(error_text(&e), "too long (out_of_range)");
+    }
+
+    #[test]
+    fn model_specs() {
+        let mut cfg = IrodoriConfig::default();
+        assert_eq!(model_spec(&cfg), "irodori-tts-mf:q5_k");
+        cfg.model = "irodori-tts-large".into();
+        assert_eq!(model_spec(&cfg), "irodori-tts-large");
+        assert_eq!(vulkan_icd(""), None);
+        assert_eq!(vulkan_icd("/x.json").as_deref(), Some("/x.json"));
     }
 
     #[test]
@@ -554,12 +620,12 @@ mod tests {
 
     #[test]
     fn moras_and_pauses_counted() {
-        let phrases = serde_json::json!([
+        let phrases = json!([
             {"moras": [{}, {}], "pause_mora": {}},
             {"moras": [{}, {}, {}], "pause_mora": null},
         ]);
         assert_eq!(count_moras(&phrases), (5, 1));
-        assert_eq!(count_moras(&serde_json::json!(null)), (0, 0));
+        assert_eq!(count_moras(&json!(null)), (0, 0));
     }
 
     #[test]

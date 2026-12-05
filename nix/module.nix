@@ -23,21 +23,18 @@ let
     }
     .${cfg.acceleration} or pkgs.llama-cpp;
   kokoro-en = pkgs.callPackage ./kokoro.nix { };
-  crispasr = pkgs.callPackage ./crispasr.nix (
-    {
-      inherit (cfg) acceleration;
-    }
-    // lib.optionalAttrs (cfg.cudaArchitectures != null) {
-      inherit (cfg) cudaArchitectures;
-    }
-  );
+  # Irodori-TTS runtime: its CUDA build is unchecked upstream, so NVIDIA
+  # runs the Vulkan one.
+  speech-cpp = pkgs.callPackage ./speech-cpp.nix {
+    acceleration = if cfg.acceleration == null then null else "vulkan";
+  };
   vvchanger-full = pkgs.callPackage ./full.nix {
     inherit
       vvchanger
       open-jtalk-dict
       llama-cpp
       kokoro-en
-      crispasr
+      speech-cpp
       ;
   };
 in

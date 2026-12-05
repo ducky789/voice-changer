@@ -117,23 +117,26 @@ VOICEVOX は日本語しか読めないので、翻訳した英語は **Kokoro-8
 - 初期化に失敗したらその結果を覚えておき、再起動するまで再試行しない。
 - 話速(`voice.speed_scale`)と音量(`voice.volume_scale`)は VOICEVOX と共通。
 
-### 2.4.1 CrispASR(Irodori-TTS)の組み込み
+### 2.4.1 speech.cpp(Irodori-TTS)の組み込み
 
-日本語の読み上げに **Irodori-TTS**(Aratako、MIT、flow matching の DiT + DAC-VAE、48kHz)も選べる。Python 版は使わず、ggml で実装した **CrispASR**(MIT)の C ABI(`include/crispasr_session.h`)を `dlopen` で読み込む(`src/irodori.rs`)。
+日本語の読み上げに **Irodori-TTS v4.1**(Aratako、MIT、flow matching の DiT + DAC-VAE、48kHz)も選べる。Python 版は使わず、ggml で実装した **speech.cpp**(MIT)の `speech worker` を子プロセスとして動かし、標準入出力の JSON Lines(protocol 4、`docs/worker.md`)でやり取りする(`src/irodori.rs`)。
 
-- CrispASR は nixpkgs に無いので flake でビルドする(`nix/crispasr.nix`、v0.8.55、CPU / CUDA / Vulkan)。`libcrispasr.so` だけを使う。
-- CrispASR は独自の ggml を持つ。そのままだと llama.cpp の ggml と soname(`libggml.so.*`)が重なり、後から読む側に先に読んだ方が渡されるので、ビルド後に `libcrispasr-ggml*.so` へ改名する。
-- Vulkan では `GGML_VK_DISABLE_INTEGER_DOT_PRODUCT`(整数ドット積のカーネルを使わない。GTX 1650 では、テキストが 9 トークン以上になると DiT の出力が NaN になり無音だった)と `CRISPASR_IRODORI_CODEC_GPU`(コーデックも GPU で動かす。CPU より約 3 倍速い)を、CrispASR が GPU を初期化する間だけ設定する。whisper の ggml がこれを読まないよう、両者の GPU 初期化はロックで排他にする。
-- モデルは名前で指定し、初回に Hugging Face(`cstr/irodori-tts-voicedesign-GGUF` / `cstr/irodori-tts-GGUF`)から Q4_K の GGUF とそのモデル用の DAC-VAE コーデックを取得する。
+- 別プロセスなので、speech.cpp の ggml が whisper.cpp や llama.cpp の ggml とぶつからない。v3 のときに使っていた CrispASR(`dlopen`)は、ggml の改名や GPU 初期化の排他が必要だったうえ、v4 に対応していない。
+- speech.cpp は nixpkgs に無いので flake でビルドする(`nix/speech-cpp.nix`、v0.12.0、CPU / Vulkan。CUDA 版は上流で未検証なので、CUDA 版の vvc も Vulkan 版を使う)。`speech` は ggml を静的リンクしていて、モデルの取得に `curl` を使う。
+- プログラムは `irodori.speech`、`$VVCHANGER_SPEECH`、`PATH` の `speech` の順に探す。
+- NVIDIA の Optimus のノート PC では、Vulkan のドライバを全部読むと NVIDIA の GPU が一覧に出ない(内蔵 GPU だけになる)。`irodori.vulkan_icd = "auto"`(既定)では、NVIDIA の ICD(`/run/opengl-driver/share/vulkan/icd.d/nvidia_icd.json` など)があれば子プロセスにだけ `VK_DRIVER_FILES` / `VK_ICD_FILENAMES` で渡す。
+- 起動時に `speech pull` でモデルを取得し(初回のみ、`~/.cache/speech.cpp/models`)、ワーカーを起動して `ready` を待つ。ワーカーが落ちたら次の合成で起動し直す。ワーカーの標準エラー出力は最後の 20 行を取っておき、エラーのときに表示する。
+- モデル、参照 WAV(パス・大きさ・更新時刻)、GPU の設定を変えたときだけワーカーを起動し直す。声の決め方、説明文、乱数の種、ステップ、話速は文ごとのリクエストで渡すので、変えてもすぐ効く。
 
-| 名前 | 内容 |
-| --- | --- |
-| `600m-v3-voicedesign`(既定) | 600M VoiceDesign。声を文章で指定する(`irodori.instruct`) |
-| `500m-v3` | 500M。参照音声が無いと声は乱数の種で決まる |
+| 名前 | speech.cpp のモデル | 内容 |
+| --- | --- | --- |
+| `v4.1-mf`(既定) | `irodori-tts-mf:q5_k`(0.95GB) | MeanFlow 蒸留版。4 ステップで速い |
+| `v4.1` | `irodori-tts:q5_k`(0.94GB) | 元のモデル。既定では 16 ステップ(上流の既定は 40) |
 
-- 参照音声(`irodori.reference`、5〜15 秒の WAV)を指定すると、その声に似せる。使う権利のある声だけを使うこと。
-- 乱数の種(`irodori.seed`)を固定して、発話ごとに声が変わらないようにする。
-- CrispASR は出力に電子透かしを入れる(ライブラリの既定のまま)。
+- Q5_K は speech.cpp の表で読み間違い(CER)が一番少ない型(MF で 5.0%)。他の speech.cpp のモデル名や `.gguf` のパスも `irodori.model` に書ける。
+- GTX 1650(Vulkan)での実測: v4.1 MF で 5 秒の文を約 1.6 秒で合成、VRAM 約 1.1GB。初回はシェーダーのコンパイルで数秒遅い。
+- 参照音声(`irodori.reference`、120 秒までの WAV)は、無音区間を縮めてから `speech voice` で声ファイルにし、`~/.cache/vvchanger/models/irodori-voices/<内容のハッシュ>.voice.gguf` に置く。ワーカーには `--add-voice` で渡す。使う権利のある声だけを使うこと。
+- v3 のモデル名(`600m-v3-voicedesign` / `500m-v3`)が書かれた設定は、読み込み時に `v4.1-mf` と、それぞれ「説明文」/「参照WAV」(参照音声が無ければ説明文)に置き換える。
 
 ### 2.5 スレッド
 
@@ -221,13 +224,13 @@ VOICEVOX は日本語しか読めないので、翻訳した英語は **Kokoro-8
 
 設定 `tts_engine = "irodori"`(TUI の「合成エンジン」で「Irodori-TTS」)で、Irodori-TTS(2.4.1)で読み上げる。発話全体を一度に合成し、出力デバイスのレートにリサンプリングして `voice.volume_scale` をかける。`voice` の話速・音高・抑揚の設定は効かない。翻訳して話すときは Kokoro のまま。
 
-- 起動時と、エンジンやモデル、説明文、声の種を変えたときに、裏でモデルを読み込む(初回はダウンロード)。
-- 声の決め方は `irodori.model`(TUI の「Irodoriの声」)で選ぶ。「説明文(600M)」は VoiceDesign モデルで、`irodori.instruct`(TUI の「Irodori説明文」。Enter で文字入力欄が開き、Enter で決定、Esc で取り消し)の文から声を作る。このとき `irodori.reference` は無視する(公開されている codec に encoder が無く、参照音声を使えないため)。「参照WAV(500M)」は `irodori.reference` の WAV の声をまねる。
-- `irodori.mora_rate`(TUI の「Irodori話速」)は 1 秒あたりのモーラ数。モデルの長さ予測は文ごとに 9〜16 モーラ/秒とばらつくので、Open JTalk で数えたモーラ数と読点の数から各文の長さ(モーラ ÷ 話速 + 読点 × 0.25 秒 + 前後の無音 0.6 秒)を決め、CrispASR の `CRISPASR_IRODORI_T_LATENT` で指定する。Open JTalk が使えないときは文字から見積もる(かな 1、漢字 2 モーラ)。0 でモデルの予測に任せるが、予測は短い文(「はい。」に 2 秒など)に長すぎる時間を割り当てることがあり、余った時間に関係のない声が入る。既定の 9.0 はモデルの予測の平均に近い。
-- 参照音声は、一番大きい部分より 30 dB 以上小さい 0.2 秒を超える無音を 0.2 秒に縮めてから渡す(`crispasr_session_set_voice_samples`)。無音区間の背景雑音までまねて、生成音声の無音に雑音が乗るため。生成音声も、40 dB 以上小さい区間を先頭 0.03 秒・文中 0.3 秒・末尾 0.15 秒に縮める。
-- `irodori.seed`(TUI の「Irodori声の種」、1〜9999)は初期ノイズの乱数の種。CrispASR は文ごとに同じ種でノイズを作り直すので、同じ種なら同じ文はいつも同じ声と抑揚になる。種を変えると別の話者になる。ただし話者は文の内容にも左右されるため、文が違えば同じ種でも声が多少変わる。
-- `irodori.steps`(TUI の「Irodoriステップ」)は flow matching の段数。モデルの既定は 40 だが、遅さはほとんどコーデックと文の長さで決まり、16 でも聞き取りやすさは変わらなかった。
-- `vvc --say TEXT --tts-engine irodori [--wav out.wav]` で試せる。`VVCHANGER_DEBUG_IRODORI=1` で CrispASR のログを出す。
+- 起動時と、エンジンやモデル、声の決め方を変えたときに、裏でワーカーを起動して 1 文合成しておく(初回はダウンロード)。
+- 声の決め方は `irodori.voice`(TUI の「Irodoriの声」)で選ぶ。「説明文」(`description`)は `irodori.instruct`(TUI の「Irodori説明文」。Enter で文字入力欄が開き、Enter で決定、Esc で取り消し)の文から声を作る。「参照WAV」(`reference`)は `irodori.reference` の WAV の声をまねる。「参照WAV+説明文」(`both`)は参照の声のまま、話し方を説明文に寄せる。
+- `irodori.mora_rate`(TUI の「Irodori話速」)は 1 秒あたりのモーラ数。モデルの長さ予測は文ごとにばらつく(v3 では 9〜16 モーラ/秒)ので、Open JTalk で数えたモーラ数と読点の数から各文の長さ(モーラ ÷ 話速 + 読点 × 0.25 秒 + 前後の無音 0.6 秒、0.5〜30 秒)を決め、リクエストの `seconds` で指定する。Open JTalk が使えないときは文字から見積もる(かな 1、漢字 2 モーラ)。0 でモデルの予測に任せるが、予測は短い文(「はい。」に 2 秒など)に長すぎる時間を割り当てることがあり、余った時間に関係のない声が入る。既定の 9.0 はモデルの予測の平均に近い。
+- 参照音声は、一番大きい部分より 30 dB 以上小さい 0.2 秒を超える無音を 0.2 秒に縮めてから声ファイルにする。無音区間の背景雑音までまねて、生成音声の無音に雑音が乗るため。生成音声も、40 dB 以上小さい区間を先頭 0.03 秒・文中 0.3 秒・末尾 0.15 秒に縮める。
+- `irodori.seed`(TUI の「Irodori声の種」、1〜9999)は初期ノイズの乱数の種。文ごとに同じ種でノイズを作り直すので、同じ種なら同じ文はいつも同じ声と抑揚になる。種を変えると別の話者になる。ただし話者は文の内容にも左右されるため、文が違えば同じ種でも声が多少変わる。
+- `irodori.steps`(TUI の「Irodoriステップ」)はサンプリングの段数。0(既定)ではモデルごとの推奨(MF は 4、v4.1 は 16)。
+- `vvc --say TEXT --tts-engine irodori [--wav out.wav]` で試せる。`VVCHANGER_DEBUG_IRODORI=1` で speech.cpp のログを標準エラー出力に出す。
 
 ### 3.4 ボイス
 
@@ -379,10 +382,11 @@ Kokoro: 3.65 秒の英語を CPU で約 1.2 秒(初回の読み込みは約 0.9 
 | 最短発話 | `vad.min_speech_ms` | 100〜1000 ms | 50 | 250 ms |
 | 最長発話 | `vad.max_utterance_s` | 3〜30 s | 1 | 15 s |
 | 合成エンジン | `tts_engine` | VOICEVOX / 内蔵(フォルマント) / Irodori-TTS | — | VOICEVOX |
-| Irodoriの声 | `irodori.model` | 説明文(600M VoiceDesign) / 参照WAV(500M) | — | 説明文 |
+| Irodoriモデル | `irodori.model` | v4.1 MF(速い) / v4.1(丁寧) | — | v4.1 MF |
+| Irodoriの声 | `irodori.voice` | 説明文 / 参照WAV / 参照WAV+説明文 | — | 説明文 |
 | Irodori話速 | `irodori.mora_rate` | 0(モデル任せ)〜15 モーラ/秒 | 0.5 | 9.0 |
 | Irodori声の種 | `irodori.seed` | 1〜9999 | 1 | 1 |
-| Irodoriステップ | `irodori.steps` | 2〜40 | 2 | 16 |
+| Irodoriステップ | `irodori.steps` | 0(既定)〜40 | 1 | 既定 |
 | Irodori説明文 | `irodori.instruct` | 文字列(Enter で編集) | — | 若い女性の声。明るく、… |
 | 翻訳して話す | `translate.enabled` | オン / オフ | — | オフ |
 | 英語ボイス | `foreign_tts.speaker` | Kokoro の 11 声 | 1 | Bella (US, female) |
@@ -413,17 +417,17 @@ ignore_phrases = ["ご視聴ありがとうございました", "チャンネル
 voice = "y1"                        # 内蔵合成の声: y1 f1 f2 m1 m2 c1 r1(3.3.1)
 
 [irodori]
-# crispasr_dir = "/path/to/crispasr"  # 省略時は $VVCHANGER_CRISPASR
-model = "600m-v3-voicedesign"       # "600m-v3-voicedesign"、"500m-v3"、または .gguf のパス(そのときは codec も指定)
-# codec = "/path/to/dacvae.gguf"     # 省略時はモデルと一緒に公開されているもの
-instruct = "若い女性の声。明るく、はっきりと自然に話している。"   # VoiceDesign: 声の説明
-# reference = "/path/to/voice.wav"   # この声に似せる(5〜15 秒、使う権利のある声だけ)
-steps = 16                          # flow matching の段数(モデルの既定は 40)
-seed = 1                            # 固定すると声が発話ごとに変わらない
+# speech = "/path/to/speech"         # speech.cpp のプログラム。省略時は $VVCHANGER_SPEECH、無ければ PATH の speech
+model = "v4.1-mf"                   # "v4.1-mf"、"v4.1"、または speech.cpp のモデル名か .gguf のパス
+voice = "description"               # "description"(説明文)、"reference"(参照WAV)、"both"
+instruct = "若い女性の声。明るく、はっきりと自然に話している。"   # 声と話し方の説明
+# reference = "/path/to/voice.wav"   # この声に似せる(120 秒まで、使う権利のある声だけ)
+mora_rate = 9.0                     # 1 秒あたりのモーラ数。0 = モデルの予測
+steps = 0                           # サンプリングの段数。0 = モデルごとの推奨
+seed = 1                            # 同じ種なら同じ文は同じ音声
 use_gpu = true
-gpu_int_dot = false                 # Vulkan の整数ドット積カーネルを使う(GTX 1650 では長めの文が無音になった)
-codec_gpu = true                    # コーデックも GPU で動かす
-gpu_backend = ""                    # "vulkan" / "cuda"、空 = 自動
+device = ""                         # speech.cpp のデバイス名("Vulkan0" など)。空 = 自動
+vulkan_icd = "auto"                 # 子プロセスに渡す Vulkan ICD。"auto" = NVIDIA のがあれば、"" = 渡さない
 threads = 0
 
 [voice]
@@ -520,8 +524,8 @@ whisper_model = "small"             # 多言語モデル(既定: CPU 版は smal
 | `VVCHANGER_LLAMA_CPP` | llama.cpp のディレクトリ(`lib/libllama.so`)。設定ファイルが優先 |
 | `VVCHANGER_SHERPA_ONNX` | sherpa-onnx のディレクトリ(`lib/libsherpa-onnx-c-api.so`)。設定ファイルが優先 |
 | `VVCHANGER_KOKORO` | Kokoro のモデルのディレクトリ。設定ファイルが優先 |
-| `VVCHANGER_CRISPASR` | CrispASR のディレクトリ(`lib/libcrispasr.so`)。設定ファイルが優先 |
-| `VVCHANGER_DEBUG_IRODORI` | 1 か 2 で CrispASR(Irodori)のログを標準エラー出力に出す |
+| `VVCHANGER_SPEECH` | speech.cpp の `speech` プログラム。設定ファイルが優先 |
+| `VVCHANGER_DEBUG_IRODORI` | 設定すると speech.cpp(Irodori)のログを標準エラー出力に出す |
 | `VVCHANGER_LLAMA_INCLUDE` / `VVCHANGER_SHERPA_INCLUDE` | ビルド時: `llama.h` / `sherpa-onnx/c-api/c-api.h` のあるディレクトリ(構造体の生成に使う) |
 | `VVCHANGER_DUMP_DIR` | 指定すると、whisper に渡した発話を WAV で保存する(デバッグ用) |
 | `GGML_*` | ビルド時に whisper.cpp の CMake 設定として渡される |
@@ -567,11 +571,11 @@ vvc [OPTIONS]
 | 出力 | 内容 |
 | --- | --- |
 | `packages.<system>.vvchanger` | `vvc` 本体(whisper.cpp 組み込み。VOICEVOX CORE・llama.cpp・sherpa-onnx は含まない) |
-| `packages.<system>.vvchanger-full`(= `default`) | VOICEVOX CORE、Open JTalk 辞書、llama.cpp(CPU)、sherpa-onnx、Kokoro、CrispASR の場所を設定したラッパー付き |
+| `packages.<system>.vvchanger-full`(= `default`) | VOICEVOX CORE、Open JTalk 辞書、llama.cpp(CPU)、sherpa-onnx、Kokoro、speech.cpp の場所を設定したラッパー付き |
 | `packages.<system>.vvchanger-cuda` | whisper と llama.cpp(`llama-cpp-cuda`)を NVIDIA GPU(CUDA)で動かす版 |
 | `packages.<system>.vvchanger-vulkan` | whisper と llama.cpp(`llama-cpp-vulkan`)を Vulkan で動かす版(NVIDIA / AMD / Intel) |
 | `packages.<system>.kokoro-en` | Kokoro-82M v0.19(英語)の sherpa-onnx 用モデル |
-| `packages.<system>.crispasr` / `crispasr-cuda` / `crispasr-vulkan` | Irodori-TTS を動かす CrispASR(2.4.1)。各ラッパーは同じ GPU 方式のものを使う |
+| `packages.<system>.speech-cpp` / `speech-cpp-vulkan` | Irodori-TTS を動かす speech.cpp(2.4.1)。CPU 版の vvc は CPU 版、CUDA 版と Vulkan 版の vvc は Vulkan 版を使う |
 | `packages.<system>.vvchanger-cuda-unwrapped` / `vvchanger-vulkan-unwrapped` | 上の 2 つの VOICEVOX CORE 無し版 |
 | `packages.<system>.open-jtalk-dict` | Open JTalk 辞書 1.11 |
 | `apps.<system>.default` / `cuda` / `vulkan` | `nix run .`、`nix run .#cuda`、`nix run .#vulkan` で起動 |

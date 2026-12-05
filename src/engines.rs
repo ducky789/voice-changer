@@ -138,11 +138,6 @@ pub const ACCELERATION: &str = if cfg!(feature = "cuda") {
     "CPU"
 };
 
-/// Held while a ggml copy sets up its GPU backend. Irodori sets ggml
-/// environment variables for its own copy during that time (see
-/// `irodori.rs`); whisper's copy must not see them.
-pub static GPU_INIT: Mutex<()> = Mutex::new(());
-
 pub struct Whisper {
     // The state keeps the model alive too; held here for clarity.
     _ctx: WhisperContext,
@@ -188,10 +183,7 @@ pub fn whisper_model(cfg: &Config, name: &str, progress: &dyn Fn(String)) -> Res
         .use_gpu(cfg.whisper_use_gpu)
         .gpu_device(cfg.whisper_gpu_device)
         .flash_attn(cfg.whisper_flash_attn);
-    let ctx = {
-        let _gpu = GPU_INIT.lock().unwrap();
-        WhisperContext::new_with_params(path_str, params)
-    }
+    let ctx = WhisperContext::new_with_params(path_str, params)
     .map_err(|e| anyhow!("failed to load whisper model {}: {e}", path.display()))?;
     let state = ctx
         .create_state()
